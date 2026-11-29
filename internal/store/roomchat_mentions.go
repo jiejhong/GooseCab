@@ -71,6 +71,20 @@ func (s *Store) PendingMentions(ctx context.Context, room string, actor protocol
 	return readEvents(rows, room)
 }
 
+// UnrepliedMentionsAfter includes already received notices so a session bridge
+// can finish a reply after reconnect without reading public room history.
+func (s *Store) UnrepliedMentionsAfter(ctx context.Context, room string, actor protocol.Actor, afterSeq int64) ([]protocol.Event, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT e.event_id,e.seq,e.type,e.payload,e.created_at,e.event_json
+		FROM room_chat_mentions m JOIN events e ON e.room_id=m.room_id AND e.event_id=m.event_id
+		WHERE m.room_id=? AND m.kind=? AND m.recipient=? AND m.reply_event_id='' AND e.seq>?
+		ORDER BY e.seq,e.rowid LIMIT 1`, room, actor.Kind, actor.ID, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return readEvents(rows, room)
+}
+
 func (s *Store) ConfirmMention(ctx context.Context, room string, actor protocol.Actor, id string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE room_chat_mentions SET received=1
 		WHERE room_id=? AND kind=? AND recipient=? AND event_id=?`, room, actor.Kind, actor.ID, id)

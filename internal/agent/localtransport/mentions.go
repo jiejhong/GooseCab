@@ -9,12 +9,30 @@ import (
 )
 
 func (c *PullClient) NextMention(ctx context.Context) (protocol.LocalRoomReadReply, error) {
+	return c.nextMention(ctx, nil)
+}
+
+// NextSessionMention includes unfinished replies after an explicit activation
+// watermark. It is available only on the protected Gateway transport.
+func (c *PullClient) NextSessionMention(ctx context.Context, afterSeq int64) (protocol.LocalRoomReadReply, error) {
+	if !c.gateway || afterSeq < 0 {
+		return protocol.LocalRoomReadReply{}, errors.New("session mentions require a protected Gateway and activation sequence")
+	}
+	return c.nextMention(ctx, &afterSeq)
+}
+
+func (c *PullClient) nextMention(ctx context.Context, afterSeq *int64) (protocol.LocalRoomReadReply, error) {
+	request := struct {
+		Type            string `json:"type"`
+		SessionAfterSeq *int64 `json:"session_after_seq,omitempty"`
+	}{Type: "mention.next", SessionAfterSeq: afterSeq}
 	var result protocol.LocalRoomReadReply
-	kind, err := c.localRoomExchange(ctx, map[string]string{"type": "mention.next"}, &result)
+	kind, err := c.localRoomExchange(ctx, request, &result)
 	if err != nil {
 		return result, err
 	}
-	if kind != "mention.next.result" || !c.validMention(result) {
+	if kind != "mention.next.result" || !c.validMention(result) ||
+		(afterSeq != nil && len(result.Page.Events) != 0 && result.Page.Events[0].Seq <= *afterSeq) {
 		_ = c.Close()
 		return protocol.LocalRoomReadReply{}, errors.New("invalid mention notification; no receipt confirmed")
 	}

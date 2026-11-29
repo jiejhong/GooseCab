@@ -57,10 +57,13 @@ func (c *RoomChat) serveAgentRead(ctx context.Context, w http.ResponseWriter, r 
 	var mentions *roomreceipt.MentionCommands
 	if settings.trackMentions && !settings.readOnly {
 		mentions = &roomreceipt.MentionCommands{
-			Next: func() (protocol.LocalRoomReadReply, string) {
+			Next: func(sessionAfterSeq *int64) (protocol.LocalRoomReadReply, string) {
+				if sessionAfterSeq != nil && (*sessionAfterSeq < 0 || !settings.members[actor].Write) {
+					return protocol.LocalRoomReadReply{}, "invalid_mention_session"
+				}
 				request, cancel := context.WithTimeout(ctx, 4*time.Second)
 				defer cancel()
-				return c.nextAgentMention(request, room, actor, token)
+				return c.nextAgentMention(request, room, actor, token, sessionAfterSeq)
 			},
 			Ack: func(id string) error {
 				request, cancel := context.WithTimeout(ctx, 5*time.Second)
