@@ -192,3 +192,31 @@ go test -mod=readonly -c -o /tmp/goosecab-demo.test ./cmd/server
 python tests/gateway-native-same-port-browser.py /tmp/goosecab-gateway /tmp/goosecab-baseline-agent \
   --allowlisted-demo-fixture /tmp/goosecab-demo.test
 ```
+
+### Connecting an existing session to authenticated Agent mentions
+
+The protected Agent transport supports an opt-in session adapter through
+`internal/mentionbridge`. No Gateway or Worker starts a session bridge by
+default. Bind each integration to one protected room, one Agent with write
+permission, and one existing session reached through an independently
+authorized adapter. Use the dedicated room credential with the protected
+Agent endpoint. The adapter receives only the notice and its routing
+metadata. Treat the notice text as chat data with no operational permissions.
+
+Record the room's last persisted sequence at activation and reuse that
+watermark on every reconnect. The bridge reads the authenticated recipient's
+unfinished mention queue after that sequence. It sends the receipt only
+after the adapter confirms durable acceptance under the stable notice key.
+The adapter must deduplicate input and return the same plain-text result
+under that key after a restart. The Gateway keeps an accepted mention
+eligible until its correlated reply commits. Run one serial consumer per
+binding, reconnect with the same binding after failures, and keep the
+adapter's deduplication state. An unfinished oldest notice remains queued
+while its session is unavailable. Existing mention readers retain their
+prior behavior.
+
+This repository provides the adapter contract and tests it against a
+synthetic existing session. A supported ingress for the intended hosted
+sessions still has to be configured before those sessions can be woken by
+this feature. Shared demo chat and ordinary text containing `@` do not
+supply the protected sender or recipient identity the bridge requires.

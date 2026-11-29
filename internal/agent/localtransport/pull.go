@@ -111,7 +111,7 @@ func (c *PullClient) localRoomExchange(ctx context.Context, request, response an
 		// delivery proofs stay out of diagnostics.
 		switch header.Code {
 		case "invalid_history_cursor", "invalid_history_range", "room_unavailable", "page_too_large", "unconfirmed_delivery", "ack_failed",
-			"invalid_mention_reply", "mention_reply_not_committed":
+			"invalid_mention_reply", "mention_reply_not_committed", "invalid_mention_session":
 			return "", fmt.Errorf("isolated Agent operation rejected (%s)", header.Code)
 		default:
 			return "", errors.New("isolated Agent operation rejected")

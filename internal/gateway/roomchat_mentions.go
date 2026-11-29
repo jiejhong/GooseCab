@@ -104,7 +104,7 @@ func (c *RoomChat) serveMentionHTTP(w http.ResponseWriter, r *http.Request, room
 	}
 }
 
-func (c *RoomChat) nextAgentMention(ctx context.Context, room string, actor protocol.Actor, token string) (protocol.LocalRoomReadReply, string) {
+func (c *RoomChat) nextAgentMention(ctx context.Context, room string, actor protocol.Actor, token string, sessionAfterSeq *int64) (protocol.LocalRoomReadReply, string) {
 	sub := c.ws.Bus.SubscribeRoom(room, 8)
 	defer c.ws.Bus.Unsubscribe(sub)
 	wait := time.NewTimer(2 * time.Second)
@@ -113,7 +113,13 @@ func (c *RoomChat) nextAgentMention(ctx context.Context, room string, actor prot
 	page := &protocol.LocalRoomPage{RoomID: room, AgentID: actor.ID, Events: []protocol.Event{}}
 	reply := protocol.LocalRoomReadReply{Type: "mention.next.result", Page: page}
 	for {
-		events, err := c.ws.Store.PendingMentions(ctx, room, actor, 1)
+		var events []protocol.Event
+		var err error
+		if sessionAfterSeq != nil {
+			events, err = c.ws.Store.UnrepliedMentionsAfter(ctx, room, actor, *sessionAfterSeq)
+		} else {
+			events, err = c.ws.Store.PendingMentions(ctx, room, actor, 1)
+		}
 		if err != nil {
 			return protocol.LocalRoomReadReply{}, "room_unavailable"
 		}

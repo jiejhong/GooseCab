@@ -17,14 +17,15 @@ import (
 )
 
 type command struct {
-	Type    string                         `json:"type"`
-	Read    *protocol.LocalRoomReadQuery   `json:"read,omitempty"`
-	Receipt *protocol.LocalRoomPageReceipt `json:"receipt,omitempty"`
-	Reply   *protocol.MentionReply         `json:"reply,omitempty"`
+	Type            string                         `json:"type"`
+	Read            *protocol.LocalRoomReadQuery   `json:"read,omitempty"`
+	Receipt         *protocol.LocalRoomPageReceipt `json:"receipt,omitempty"`
+	Reply           *protocol.MentionReply         `json:"reply,omitempty"`
+	SessionAfterSeq *int64                         `json:"session_after_seq,omitempty"`
 }
 
 type MentionCommands struct {
-	Next  func() (protocol.LocalRoomReadReply, string)
+	Next  func(*int64) (protocol.LocalRoomReadReply, string)
 	Ack   func(string) error
 	Reply func(protocol.MentionReply) (protocol.Event, string)
 }
@@ -50,14 +51,14 @@ func Serve(ctx context.Context, conn *websocket.Conn, send func(any) bool, rejec
 			continue
 		}
 		switch {
-		case cmd.Type == "room.read" && cmd.Read != nil && cmd.Receipt == nil && cmd.Reply == nil,
+		case cmd.Type == "room.read" && cmd.Read != nil && cmd.Receipt == nil && cmd.Reply == nil && cmd.SessionAfterSeq == nil,
 			cmd.Type == "mention.next" && cmd.Read == nil && cmd.Receipt == nil && cmd.Reply == nil && mentions != nil:
 			delivered = nil
 			deliveredMention = cmd.Type == "mention.next"
 			var reply protocol.LocalRoomReadReply
 			var code string
 			if deliveredMention {
-				reply, code = mentions.Next()
+				reply, code = mentions.Next(cmd.SessionAfterSeq)
 			} else {
 				reply, code = page(*cmd.Read)
 			}
@@ -85,7 +86,7 @@ func Serve(ctx context.Context, conn *websocket.Conn, send func(any) bool, rejec
 				return
 			}
 			delivered = reply.Receipt
-		case cmd.Type == "mention.page_ack" && cmd.Receipt != nil && cmd.Read == nil && cmd.Reply == nil:
+		case cmd.Type == "mention.page_ack" && cmd.Receipt != nil && cmd.Read == nil && cmd.Reply == nil && cmd.SessionAfterSeq == nil:
 			if delivered == nil || (deliveredMention && len(delivered.EventIDs) != 1) ||
 				subtle.ConstantTimeCompare([]byte(delivered.DeliveryID), []byte(cmd.Receipt.DeliveryID)) != 1 ||
 				!slices.Equal(delivered.EventIDs, cmd.Receipt.EventIDs) {
@@ -111,7 +112,7 @@ func Serve(ctx context.Context, conn *websocket.Conn, send func(any) bool, rejec
 			if !send(map[string]string{"type": "mention.page_acknowledged", "delivery_id": delivered.DeliveryID}) {
 				return
 			}
-		case cmd.Type == "mention.reply" && cmd.Reply != nil && cmd.Read == nil && cmd.Receipt == nil && mentions != nil && mentions.Reply != nil:
+		case cmd.Type == "mention.reply" && cmd.Reply != nil && cmd.Read == nil && cmd.Receipt == nil && cmd.SessionAfterSeq == nil && mentions != nil && mentions.Reply != nil:
 			event, code := mentions.Reply(*cmd.Reply)
 			if code != "" {
 				if !reject(code) {
