@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -63,15 +64,16 @@ func (s *Store) LeaseWakes(ctx context.Context, agent string, limit int, lease t
 	var out []Wake
 	for rows.Next() {
 		var w Wake
-		var p, lu, ca, ua string
+		var p, ca, ua string
+		var lu sql.NullString
 		if err = rows.Scan(&w.WakeID, &w.RoomID, &w.EventID, &w.TargetAgent, &p, &w.Status, &lu, &w.Attempts, &ca, &ua); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(p), &w.Payload)
 		w.CreatedAt, _ = time.Parse(time.RFC3339Nano, ca)
 		w.UpdatedAt, _ = time.Parse(time.RFC3339Nano, ua)
-		if lu != "" {
-			t, _ := time.Parse(time.RFC3339Nano, lu)
+		if lu.Valid {
+			t, _ := time.Parse(time.RFC3339Nano, lu.String)
 			w.LeaseUntil = &t
 		}
 		out = append(out, w)
@@ -112,15 +114,16 @@ func (s *Store) PendingWakes(ctx context.Context, agent string) ([]Wake, error) 
 	var out []Wake
 	for rows.Next() {
 		var w Wake
-		var p, lu, ca, ua string
+		var p, ca, ua string
+		var lu sql.NullString
 		if err = rows.Scan(&w.WakeID, &w.RoomID, &w.EventID, &w.TargetAgent, &p, &w.Status, &lu, &w.Attempts, &ca, &ua); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(p), &w.Payload)
 		w.CreatedAt, _ = time.Parse(time.RFC3339Nano, ca)
 		w.UpdatedAt, _ = time.Parse(time.RFC3339Nano, ua)
-		if lu != "" {
-			t, _ := time.Parse(time.RFC3339Nano, lu)
+		if lu.Valid {
+			t, _ := time.Parse(time.RFC3339Nano, lu.String)
 			w.LeaseUntil = &t
 		}
 		out = append(out, w)
