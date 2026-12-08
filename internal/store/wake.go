@@ -104,5 +104,26 @@ func (s *Store) UpdateWakeStatus(ctx context.Context, wakeID, status string) err
 }
 
 func (s *Store) PendingWakes(ctx context.Context, agent string) ([]Wake, error) {
-	return s.LeaseWakes(ctx, agent, 1, 1*time.Nanosecond)
+	rows, err := s.db.QueryContext(ctx, `SELECT wake_id,room_id,event_id,target_agent,payload,status,lease_until,attempts,created_at,updated_at FROM pending_wakes WHERE target_agent=? AND (status='pending' OR (status='leased' AND lease_until IS NOT NULL AND lease_until<?)) ORDER BY created_at`, agent, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Wake
+	for rows.Next() {
+		var w Wake
+		var p, lu, ca, ua string
+		if err = rows.Scan(&w.WakeID, &w.RoomID, &w.EventID, &w.TargetAgent, &p, &w.Status, &lu, &w.Attempts, &ca, &ua); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(p), &w.Payload)
+		w.CreatedAt, _ = time.Parse(time.RFC3339Nano, ca)
+		w.UpdatedAt, _ = time.Parse(time.RFC3339Nano, ua)
+		if lu != "" {
+			t, _ := time.Parse(time.RFC3339Nano, lu)
+			w.LeaseUntil = &t
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
 }
