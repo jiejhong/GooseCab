@@ -101,6 +101,23 @@ func migrate(db *sql.DB) error {
 	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_events_room_seq ON events(room_id,seq)`); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS pending_wakes (
+		wake_id TEXT PRIMARY KEY,
+		room_id TEXT NOT NULL,
+		event_id TEXT NOT NULL,
+		target_agent TEXT NOT NULL,
+		payload TEXT NOT NULL,
+		status TEXT NOT NULL DEFAULT 'pending',
+		lease_until TEXT,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_pending_wakes_target_status ON pending_wakes(target_agent,status,lease_until)`); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
