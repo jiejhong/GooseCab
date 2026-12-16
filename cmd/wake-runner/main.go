@@ -21,8 +21,9 @@ import (
 )
 
 type bindingState struct {
-	Origin, Room, Agent, Workspace, Owner, Thread string
-	Binding                                       protocol.RunnerBinding
+	Origin, Room, Agent, Workspace, Owner, Thread                           string
+	Binding                                                                 protocol.RunnerBinding
+	Runtime, OpenCodeOrigin, OpenCodeAgent, OpenCodeProvider, OpenCodeModel string
 }
 
 func main() {
@@ -34,21 +35,33 @@ func main() {
 
 func run() error {
 	var binding bindingState
-	var stateDir, tokenPath string
+	var stateDir, tokenPath, openCodePasswordPath string
+	var probe bool
+	flag.StringVar(&binding.Runtime, "runtime", "codex", "reply runtime (codex or opencode)")
+	flag.BoolVar(&probe, "probe", false, "check a fresh local runtime session without contacting the Gateway or requesting a model turn")
+	flag.StringVar(&binding.OpenCodeOrigin, "opencode-origin", "", "isolated OpenCode HTTP loopback origin")
+	flag.StringVar(&binding.OpenCodeAgent, "opencode-agent", "", "deny-all OpenCode primary Agent")
+	flag.StringVar(&binding.OpenCodeProvider, "opencode-provider", "", "OpenCode provider ID")
+	flag.StringVar(&binding.OpenCodeModel, "opencode-model", "", "OpenCode model ID")
+	flag.StringVar(&openCodePasswordPath, "opencode-password-file", "", "private isolated OpenCode server password file")
 	flag.StringVar(&binding.Origin, "gateway", "", "Gateway HTTPS origin")
 	flag.StringVar(&binding.Room, "room", "", "authorized room")
 	flag.StringVar(&binding.Agent, "agent", "", "authorized recipient")
 	flag.StringVar(&binding.Binding.Worker, "worker", "", "configured Worker ID")
 	flag.StringVar(&binding.Binding.Target, "target", "", "configured logical target")
-	flag.StringVar(&binding.Workspace, "workspace", "", "empty dedicated Codex working directory")
+	flag.StringVar(&binding.Workspace, "workspace", "", "empty dedicated runtime working directory")
 	flag.StringVar(&stateDir, "state", "", "private durable runner state directory")
 	flag.StringVar(&tokenPath, "token-file", "", "private runner credential file")
 	flag.Parse()
-	if binding.Agent == "" || !filepath.IsAbs(binding.Workspace) || !filepath.IsAbs(stateDir) ||
-		!filepath.IsAbs(tokenPath) || os.Geteuid() == 0 {
-		return errors.New("run as a dedicated unprivileged user with explicit Agent, workspace, state and credential paths")
+	if os.Geteuid() == 0 || !filepath.IsAbs(binding.Workspace) ||
+		(!probe && (binding.Agent == "" || !filepath.IsAbs(stateDir) || !filepath.IsAbs(tokenPath))) {
+		return errors.New("run as a dedicated unprivileged user with explicit workspace and runner binding paths")
 	}
-	for _, path := range []string{binding.Workspace, stateDir} {
+	paths := []string{binding.Workspace}
+	if !probe {
+		paths = append(paths, stateDir)
+	}
+	for _, path := range paths {
 		info, err := os.Lstat(path)
 		if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
 			return errors.New("runner state and workspace require pre-existing 0700 directories")
@@ -56,7 +69,20 @@ func run() error {
 	}
 	workspace, err := os.ReadDir(binding.Workspace)
 	if err != nil || len(workspace) != 0 {
-		return errors.New("Codex reply workspace must be empty")
+		return errors.New("reply runtime workspace must be empty")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if probe {
+		initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		runtime, err := startRuntime(initCtx, ctx, binding, openCodePasswordPath)
+		if err != nil {
+			return err
+		}
+		defer runtime.Close()
+		fmt.Printf("%s: isolated session, reply-only policy and transport verified; no turn requested\n", binding.Runtime)
+		return nil
 	}
 	dir, err := os.Open(stateDir)
 	if err != nil {
@@ -66,13 +92,9 @@ func run() error {
 	if err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return errors.New("runner state directory is in use")
 	}
-	info, err := os.Lstat(tokenPath)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 512 {
-		return errors.New("runner credential must be a private regular file")
-	}
-	raw, err := os.ReadFile(tokenPath)
+	token, err := readPrivateCredential(tokenPath)
 	if err != nil {
-		return errors.New("could not read runner credential")
+		return err
 	}
 	bindingPath := filepath.Join(stateDir, "binding.json")
 	rawState, err := os.ReadFile(bindingPath)
@@ -81,6 +103,9 @@ func run() error {
 		var prior bindingState
 		if json.Unmarshal(rawState, &prior) != nil || prior.Owner == "" {
 			return errors.New("invalid saved runner binding")
+		}
+		if prior.Runtime == "" {
+			prior.Runtime = "codex"
 		}
 		binding.Owner, binding.Thread = prior.Owner, prior.Thread
 		if binding != prior {
@@ -94,32 +119,32 @@ func run() error {
 	default:
 		return err
 	}
-	client, err := wakerunner.NewClient(nil, binding.Origin, binding.Room, binding.Agent, strings.TrimSpace(string(raw)), binding.Owner, binding.Binding)
+	client, err := wakerunner.NewClient(nil, binding.Origin, binding.Room, binding.Agent, token, binding.Owner, binding.Binding)
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	codex, err := wakerunner.StartCodex(initCtx, ctx, binding.Workspace, binding.Thread)
+	runtime, err := startRuntime(initCtx, ctx, binding, openCodePasswordPath)
 	cancel()
 	if err != nil {
 		return err
 	}
-	defer codex.Close()
+	defer runtime.Close()
 	if binding.Thread == "" {
-		binding.Thread = codex.ThreadID()
+		binding.Thread = runtime.ThreadID()
 		if err = wakerunner.WritePrivate(bindingPath, binding); err != nil {
 			return err
 		}
 	}
-	runner := wakerunner.Runner{Client: client, Runtime: codex, Journal: filepath.Join(stateDir, "delivery.json")}
+	runner := wakerunner.Runner{Client: client, Runtime: runtime, Journal: filepath.Join(stateDir, "delivery.json")}
 	for ctx.Err() == nil {
 		stepCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 		worked, err := runner.Step(stepCtx)
 		cancel()
 		switch {
-		case errors.Is(err, wakerunner.ErrLease), errors.Is(err, wakerunner.ErrUnavailable):
+		case errors.Is(err, wakerunner.ErrLease), errors.Is(err, wakerunner.ErrUnavailable), errors.Is(err, wakerunner.ErrRuntimePending):
+			fmt.Fprintln(os.Stderr, err)
+		case binding.Runtime == "opencode" && errors.Is(err, wakerunner.ErrRuntimeLost):
 			fmt.Fprintln(os.Stderr, err)
 		case err != nil:
 			return err
@@ -133,4 +158,43 @@ func run() error {
 		}
 	}
 	return ctx.Err()
+}
+
+type managedRuntime interface {
+	wakerunner.Runtime
+	ThreadID() string
+	Close()
+}
+
+func startRuntime(ctx, lifetime context.Context, binding bindingState, openCodePasswordPath string) (managedRuntime, error) {
+	switch binding.Runtime {
+	case "codex":
+		if binding.OpenCodeOrigin != "" || binding.OpenCodeAgent != "" || binding.OpenCodeProvider != "" || binding.OpenCodeModel != "" || openCodePasswordPath != "" {
+			return nil, errors.New("OpenCode flags require the OpenCode runtime")
+		}
+		return wakerunner.StartCodex(ctx, lifetime, binding.Workspace, binding.Thread)
+	case "opencode":
+		password, err := readPrivateCredential(openCodePasswordPath)
+		if err != nil {
+			return nil, err
+		}
+		return wakerunner.StartOpenCode(ctx, wakerunner.OpenCodeSettings{
+			Origin: binding.OpenCodeOrigin, Workspace: binding.Workspace, Agent: binding.OpenCodeAgent,
+			Provider: binding.OpenCodeProvider, Model: binding.OpenCodeModel, Password: password,
+		}, binding.Thread)
+	default:
+		return nil, errors.New("unknown reply runtime")
+	}
+}
+
+func readPrivateCredential(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !filepath.IsAbs(path) || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 512 {
+		return "", errors.New("runner credentials must come from private regular files")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", errors.New("could not read runner credential")
+	}
+	return strings.TrimSpace(string(data)), nil
 }

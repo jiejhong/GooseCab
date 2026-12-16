@@ -32,6 +32,8 @@ jobs:
         run: go test -race ./...
       - name: Observer UI smoke test
         run: node tests/observer.test.cjs
+      - name: Wake runtime preflight contracts
+        run: node --test tests/wake-preflight.test.mjs
       - name: Real process collaboration smoke test
         run: python3 tests/collaboration-smoke.py
       - name: Skill MCP and knowledge process smoke test

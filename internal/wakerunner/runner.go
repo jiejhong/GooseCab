@@ -20,11 +20,12 @@ import (
 )
 
 var (
-	ErrUnavailable = errors.New("wake gateway unavailable")
-	ErrDenied      = errors.New("wake gateway denied this binding")
-	ErrLease       = errors.New("wake lease not current")
-	ErrRuntimeLost = errors.New("cannot confirm runtime result, resume the bound runner")
-	ErrTurnFailed  = errors.New("runtime confirmed failed turn")
+	ErrUnavailable    = errors.New("wake gateway unavailable")
+	ErrDenied         = errors.New("wake gateway denied this binding")
+	ErrLease          = errors.New("wake lease not current")
+	ErrRuntimePending = errors.New("the runtime has not settled the original turn")
+	ErrRuntimeLost    = errors.New("cannot confirm runtime result, resume the bound runner")
+	ErrTurnFailed     = errors.New("runtime confirmed failed turn")
 )
 
 type Client struct {
@@ -184,6 +185,9 @@ func (r *Runner) Step(ctx context.Context) (bool, error) {
 		cancel()
 		if ctx.Err() != nil {
 			return false, ctx.Err()
+		}
+		if !fresh && errors.Is(err, ErrRuntimePending) {
+			return false, ErrRuntimePending
 		}
 		if fresh && err != nil && !errors.Is(err, ErrTurnFailed) {
 			return false, ErrRuntimeLost
