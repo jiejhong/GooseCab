@@ -18,24 +18,13 @@ import (
 const openCodeFixtureProvider = "goosecab-local"
 const openCodeFixtureModel = "fixture-reply"
 
-type openCodeFixtureCase struct {
-	eventID string
-	text    string
-	reply   string
-}
-
-var openCodeFixtureCases = []openCodeFixtureCase{
+var openCodeFixtureCases = [2]wakeProcessCase{
 	{"wake-open-code:first", "@target synthetic-first", "first fixed fixture reply"},
 	{"wake-open-code:second", "@target synthetic-second", "second fixed fixture reply"},
 }
 
-type openCodeFixtureRequest struct {
-	input   string
-	release chan struct{}
-}
-
 type openCodeProviderFixture struct {
-	requests chan openCodeFixtureRequest
+	requests chan wakeProcessRequest
 	success  atomic.Int32
 	rejected atomic.Int32
 }
@@ -91,7 +80,7 @@ func (f *openCodeProviderFixture) ServeHTTP(w http.ResponseWriter, r *http.Reque
 
 	// Hold the terminal frame until the caller sees the Gateway's started
 	// receipt. A finished completion must not masquerade as a start signal.
-	request := openCodeFixtureRequest{input: input, release: make(chan struct{})}
+	request := wakeProcessRequest{input: input, release: make(chan struct{})}
 	select {
 	case f.requests <- request:
 	case <-r.Context().Done():
@@ -178,7 +167,7 @@ func TestOpenCodeLoopbackProviderContract(t *testing.T) {
 }
 
 func TestOpenCodeLoopbackProviderCompletion(t *testing.T) {
-	fixture := &openCodeProviderFixture{requests: make(chan openCodeFixtureRequest)}
+	fixture := &openCodeProviderFixture{requests: make(chan wakeProcessRequest)}
 	server := httptest.NewServer(fixture)
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

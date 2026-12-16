@@ -3,11 +3,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -22,12 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
-	"github.com/jiejhong/GooseCab/internal/chatmcp"
-	"github.com/jiejhong/GooseCab/internal/gateway"
-	"github.com/jiejhong/GooseCab/internal/protocol"
-	"github.com/jiejhong/GooseCab/internal/relay"
-	"github.com/jiejhong/GooseCab/internal/store"
 	"github.com/jiejhong/GooseCab/internal/wakerunner"
 )
 
@@ -49,7 +41,7 @@ func TestOpenCodeWakeRunnerProcess(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 95*time.Second)
 	defer cancel()
-	provider := &openCodeProviderFixture{requests: make(chan openCodeFixtureRequest)}
+	provider := &openCodeProviderFixture{requests: make(chan wakeProcessRequest)}
 	fixture := httptest.NewServer(provider)
 	defer fixture.Close()
 	origin, password, workspace := startOpenCodeWakeFixture(t, ctx, binary, fixture.URL)
@@ -62,123 +54,7 @@ func TestOpenCodeWakeRunnerProcess(t *testing.T) {
 	}
 	defer engine.Close()
 
-	gw, db, senderToken, runnerToken, binding := openCodeWakeGateway(t)
-	sentAt := time.Now()
-	first := sendFixtureMentions(t, ctx, gw, senderToken)
-	if time.Since(sentAt) >= 10*time.Second {
-		t.Fatal("fixture mentions did not arrive within ten seconds")
-	}
-	retried := sendFixtureMentions(t, ctx, gw, senderToken)
-	if first != retried {
-		t.Fatalf("reconnected Chat MCP did not return the original send receipts: %v vs %v", first, retried)
-	}
-
-	transport := &lostWakeResponse{transport: gw.Client().Transport}
-	transport.drop.Store(true)
-	connect := func() *wakerunner.Client {
-		t.Helper()
-		client, err := wakerunner.NewClient(&http.Client{Transport: transport}, gw.URL, wakeProcessRoom,
-			"target", runnerToken, "opencode-fixture-runner", binding)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return client
-	}
-	runner := wakerunner.Runner{Client: connect(), Runtime: engine, Journal: filepath.Join(t.TempDir(), "journal.json")}
-
-	var turns, wakes [2]string
-	for i, entry := range openCodeFixtureCases {
-		queued := openCodeWakeReceipt(t, gw, senderToken, entry.eventID)
-		if queued.State != "queued" || queued.WakeID == "" {
-			t.Fatalf("MCP did not queue %s: %+v", entry.eventID, queued)
-		}
-		wakes[i] = queued.WakeID
-		stepCtx, stop := context.WithTimeout(ctx, 25*time.Second)
-		defer stop()
-		result := make(chan error, 1)
-		go func() {
-			worked, err := runner.Step(stepCtx)
-			if err == nil && !worked {
-				err = errors.New("runner did not claim a wake")
-			}
-			result <- err
-		}()
-		var request openCodeFixtureRequest
-		select {
-		case request = <-provider.requests:
-		case err := <-result:
-			t.Fatalf("runner exited before model request for %s: %v", entry.eventID, err)
-		case <-stepCtx.Done():
-			t.Fatalf("timed out waiting for model request for %s (rejected=%d)", entry.eventID, provider.rejected.Load())
-		}
-		if !strings.HasPrefix(request.input, "GooseCab delivery "+queued.WakeID+"\n") || !strings.HasSuffix(request.input, "\n"+entry.text) {
-			t.Fatalf("provider input was not bound to %s", entry.eventID)
-		}
-		ticker := time.NewTicker(40 * time.Millisecond)
-		for turns[i] == "" {
-			select {
-			case <-ticker.C:
-				started := openCodeWakeReceipt(t, gw, senderToken, entry.eventID)
-				if started.State == "started" && started.TurnID != "" && started.ReplyID == "" {
-					turns[i] = started.TurnID
-				}
-			case err := <-result:
-				ticker.Stop()
-				t.Fatalf("runner finished before a started receipt for %s: %v", entry.eventID, err)
-			case <-stepCtx.Done():
-				ticker.Stop()
-				t.Fatalf("no started receipt before terminal provider frame for %s", entry.eventID)
-			}
-		}
-		ticker.Stop()
-		close(request.release)
-		var stepErr error
-		select {
-		case stepErr = <-result:
-		case <-stepCtx.Done():
-			t.Fatalf("timed out waiting for completion of %s", entry.eventID)
-		}
-		stop()
-		if i == 0 {
-			if !errors.Is(stepErr, wakerunner.ErrUnavailable) || transport.drop.Load() {
-				t.Fatalf("expected a lost response after the first Gateway commit, got %v", stepErr)
-			}
-			runner.Client = connect()
-		} else if stepErr != nil {
-			t.Fatalf("second delivery after reconnect: %v", stepErr)
-		}
-		completed := openCodeWakeReceipt(t, gw, senderToken, entry.eventID)
-		if completed.State != "completed" || completed.TurnID != turns[i] || completed.ReplyID == "" {
-			t.Fatalf("missing completed receipt for %s: %+v", entry.eventID, completed)
-		}
-	}
-
-	if worked, err := runner.Step(ctx); worked || err != nil {
-		t.Fatalf("runner found duplicate work after both original turns: %t %v", worked, err)
-	}
-	if turns[0] == turns[1] || provider.success.Load() != 2 || provider.rejected.Load() != 0 {
-		t.Fatalf("want two distinct turns, two tool-free local requests and zero rejected requests: turns=%v calls=%d rejected=%d",
-			turns, provider.success.Load(), provider.rejected.Load())
-	}
-	events, err := db.EventsAfter(ctx, wakeProcessRoom, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(events) != 4 {
-		t.Fatalf("expected two persisted originals and two replies, got %d events", len(events))
-	}
-	for i, entry := range openCodeFixtureCases {
-		if events[i].EventID != entry.eventID {
-			t.Fatalf("original %s missing", entry.eventID)
-		}
-		event := events[i+2]
-		payload, _ := event.Payload.(map[string]any)
-		status := openCodeWakeReceipt(t, gw, senderToken, entry.eventID)
-		if event.Actor != (protocol.Actor{Kind: "agent", ID: "target"}) || event.CausationID != entry.eventID ||
-			event.EventID != status.ReplyID || payload["text"] != entry.reply {
-			t.Fatalf("reply is not exactly linked to %s", entry.eventID)
-		}
-	}
+	wakes, turns := exerciseWakeProcess(t, ctx, wakeProcessRoom, openCodeFixtureCases, engine, provider.requests, &provider.success, &provider.rejected)
 	checkOpenCodeFixtureHistory(t, ctx, origin, password, engine.ThreadID(), wakes, turns)
 	t.Logf("verified two real OpenCode step starts %v and two linked replies without tool use (fixed local provider)", turns)
 }
@@ -188,9 +64,9 @@ func TestOpenCodeWakeRunnerProcess(t *testing.T) {
 func TestOpenCodeWakeChatMCPFixture(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	gw, db, sender, _, _ := openCodeWakeGateway(t)
-	first := sendFixtureMentions(t, ctx, gw, sender)
-	if second := sendFixtureMentions(t, ctx, gw, sender); first != second {
+	gw, db, sender, _, _ := wakeProcessGateway(t, wakeProcessRoom)
+	first := sendFixtureMentions(t, ctx, gw, wakeProcessRoom, sender, openCodeFixtureCases)
+	if second := sendFixtureMentions(t, ctx, gw, wakeProcessRoom, sender, openCodeFixtureCases); first != second {
 		t.Fatalf("duplicate sends returned new source receipts: %v vs %v", first, second)
 	}
 	events, err := db.EventsAfter(ctx, wakeProcessRoom, 0)
@@ -198,114 +74,10 @@ func TestOpenCodeWakeChatMCPFixture(t *testing.T) {
 		t.Fatalf("expected exactly two source events after duplicate sends: %d (%v)", len(events), err)
 	}
 	for i, entry := range openCodeFixtureCases {
-		if events[i].EventID != entry.eventID || openCodeWakeReceipt(t, gw, sender, entry.eventID).State != "queued" {
+		if events[i].EventID != entry.eventID || wakeProcessReceipt(t, gw, wakeProcessRoom, sender, entry.eventID).State != "queued" {
 			t.Fatalf("Chat MCP did not leave exactly one queued original for %s", entry.eventID)
 		}
 	}
-}
-
-func openCodeWakeGateway(t *testing.T) (*httptest.Server, *store.Store, string, string, protocol.RunnerBinding) {
-	t.Helper()
-	t.Setenv("GOOSECAB_AGENT_TOKEN", fixtureLegacyToken)
-	path := filepath.Join(t.TempDir(), "gateway.db")
-	db, err := store.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	sender, senderToken := roomChatFixtureMember("sender", 1, true, false)
-	target, _ := roomChatFixtureMember("target", 2, false, false)
-	human, _ := roomChatFixtureMember("fixture-human", 3, true, false)
-	grant, runnerToken := roomChatFixtureMember("runner", 4, false, false)
-	for _, member := range []*gateway.RoomChatMember{&sender, &target, &human} {
-		member.ExpiresAt = time.Now().Add(2 * time.Minute)
-	}
-	binding := protocol.RunnerBinding{Worker: "fixture-worker", Target: "opencode-local"}
-	target.Runner = &gateway.RoomChatRunner{RunnerBinding: binding, TokenSHA256: grant.TokenSHA256}
-	server := httptest.NewUnstartedServer(nil)
-	t.Cleanup(server.Close)
-	cfg := gateway.RoomChatConfig{
-		Origin: "https://" + server.Listener.Addr().String(),
-		Rooms: []gateway.RoomChatRoom{{ID: wakeProcessRoom, TrackMentionReceipts: true, AgentMentionPosts: true,
-			Humans: []gateway.RoomChatMember{human}, Agents: []gateway.RoomChatMember{sender, target},
-		}},
-	}
-	server.Config.Handler, err = assembleServerHandler(db, server.Listener.Addr().String(), path, relay.Config{}, &cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.StartTLS()
-	server.Client().Timeout = 3 * time.Second
-	return server, db, senderToken, runnerToken, binding
-}
-
-func sendFixtureMentions(t *testing.T, ctx context.Context, gw *httptest.Server, token string) [2]int64 {
-	t.Helper()
-	dialer := websocket.DefaultDialer
-	testDialer := *dialer
-	testDialer.TLSClientConfig = gw.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	websocket.DefaultDialer = &testDialer
-	client, err := chatmcp.Connect(ctx, chatmcp.Config{
-		URL: "wss" + strings.TrimPrefix(gw.URL, "https") + "/api/v1/agent/connect", Room: wakeProcessRoom, AgentID: "sender", Token: token,
-	})
-	websocket.DefaultDialer = dialer
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	var input, output bytes.Buffer
-	encoder := json.NewEncoder(&input)
-	_ = encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]string{"protocolVersion": "2025-03-26"}})
-	for i, entry := range openCodeFixtureCases {
-		_ = encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": i + 2, "method": "tools/call",
-			"params": map[string]any{"name": "chat_send", "arguments": chatmcp.SendArgs{MessageID: entry.eventID, Text: entry.text}}})
-	}
-	if err := (&chatmcp.Server{Backend: client}).Serve(ctx, &input, &output); err != nil {
-		t.Fatal(err)
-	}
-	results := json.NewDecoder(&output)
-	var init struct {
-		ID     int             `json:"id"`
-		Error  json.RawMessage `json:"error"`
-		Result json.RawMessage `json:"result"`
-	}
-	if err := results.Decode(&init); err != nil || init.ID != 1 || init.Error != nil || len(init.Result) == 0 {
-		t.Fatalf("Chat MCP failed initialization: %v", err)
-	}
-	var seq [2]int64
-	for i, entry := range openCodeFixtureCases {
-		var envelope struct {
-			ID     int `json:"id"`
-			Result struct {
-				IsError bool                    `json:"isError"`
-				Content []struct{ Text string } `json:"content"`
-			} `json:"result"`
-		}
-		var receipt struct {
-			EventID string `json:"event_id"`
-			Status  string `json:"status"`
-			Seq     int64  `json:"seq"`
-		}
-		if err := results.Decode(&envelope); err != nil || envelope.ID != i+2 || envelope.Result.IsError ||
-			len(envelope.Result.Content) != 1 || json.Unmarshal([]byte(envelope.Result.Content[0].Text), &receipt) != nil ||
-			receipt.EventID != entry.eventID || receipt.Status != "persisted" || receipt.Seq <= 0 {
-			t.Fatalf("Chat MCP did not acknowledge %s: %+v (%v)", entry.eventID, envelope, err)
-		}
-		seq[i] = receipt.Seq
-	}
-	return seq
-}
-
-func openCodeWakeReceipt(t *testing.T, gw *httptest.Server, token, eventID string) protocol.RunnerStatus {
-	t.Helper()
-	raw := roomChatHTTP(t, gw, http.MethodGet, "/api/room-chat/mentions/status?room_id="+wakeProcessRoom+"&event_id="+eventID, "Bearer "+token, "", "", http.StatusOK)
-	var status struct {
-		Recipients []store.MentionStatus `json:"recipients"`
-	}
-	if err := json.Unmarshal(raw, &status); err != nil || len(status.Recipients) != 1 || status.Recipients[0].Runner == nil {
-		t.Fatalf("cannot read runner receipt for %s: %s (%v)", eventID, raw, err)
-	}
-	return *status.Recipients[0].Runner
 }
 
 func checkOpenCodeFixtureHistory(t *testing.T, ctx context.Context, origin, password, session string, wakes, turns [2]string) {

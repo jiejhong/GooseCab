@@ -26,6 +26,18 @@ Build the Linux runner with `go build -mod=readonly ./cmd/wake-runner`. Run it u
 
 The first start creates its own Codex thread. Restart with the same state directory to resume only that thread. A runner verifies its reply-only app-server configuration before registering, uses a private stdio process, and rejects tool requests. Use this draft only with synthetic room text and a dedicated account until the real-runtime isolation and two-message acceptance pass.
 
+## Real Codex process with a local fixture
+
+On a Mac with `/usr/bin/sandbox-exec`, Go 1.23 or newer, and a trusted Codex CLI 0.170.0 executable, run from this checkout:
+
+```sh
+./scripts/test-codex-wake.sh /absolute/path/to/codex
+```
+
+The script runs the Gateway/Chat MCP/Go runner integration with the repository's locked dependencies. It launches the real app-server on stdio in an empty workspace with a temporary home and a file-based Codex profile configured for a fixed loopback Responses SSE fixture. Seatbelt allows that provider port, denies other network access, and confines writes to the temporary directory. The test checks the permitted provider and a blocked unrelated loopback listener before starting the app-server.
+
+Two adjacent mentions must produce two app-server turn starts in the same thread, two local provider requests, and one reply linked to each original. The fixture holds each terminal frame until the Gateway records the real start. It repeats the Chat MCP send IDs, drops the first successful Gateway completion response, reconnects, and reads both turns from the same app-server history to check reply identity and tool-free execution. No account, user session, or hosted model is required. This exercises the Go integration on Mac. The standalone `wake-runner` command and hosted Codex inference have separate acceptance requirements.
+
 ## Lifecycle and recovery
 
 The Gateway atomically stores the source post, private recipient records, and PR #14 queue rows. It does not apply the P1 heuristic cooldown to direct mentions. The sender's existing private receipt endpoint adds the wake ID, attempt, turn ID, reply event ID, and runner state. The protected activity page shows wake availability alongside WebSocket presence. A configured runner becomes offline after its registration lease expires. Unadapted agents appear as such in their mention receipts.
