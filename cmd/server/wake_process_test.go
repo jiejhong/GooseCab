@@ -3,8 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -36,6 +41,29 @@ type wakeProcessRequest struct {
 func exerciseWakeProcess(t *testing.T, ctx context.Context, room string, cases [2]wakeProcessCase, engine wakerunner.Runtime,
 	requests <-chan wakeProcessRequest, accepted, rejected *atomic.Int32) ([2]string, [2]string) {
 	t.Helper()
+	wakes, turns := exerciseWakeTurns(t, ctx, room, cases, engine, 25*time.Second, nil,
+		func(ctx context.Context, entry wakeProcessCase, wake string, result <-chan error) (chan struct{}, error) {
+			select {
+			case request := <-requests:
+				if !strings.HasPrefix(request.input, "GooseCab delivery "+wake+"\n") || !strings.HasSuffix(request.input, "\n"+entry.text) {
+					return nil, errors.New("provider input was not bound to the original")
+				}
+				return request.release, nil
+			case err := <-result:
+				return nil, fmt.Errorf("runner exited before the provider request: %w", err)
+			case <-ctx.Done():
+				return nil, fmt.Errorf("timed out waiting for the provider request (rejected=%d): %w", rejected.Load(), ctx.Err())
+			}
+		})
+	if accepted.Load() != 2 || rejected.Load() != 0 {
+		t.Fatalf("want exactly two tool-free local requests and zero rejected requests (accepted=%d rejected=%d)", accepted.Load(), rejected.Load())
+	}
+	return wakes, turns
+}
+
+func exerciseWakeTurns(t *testing.T, ctx context.Context, room string, cases [2]wakeProcessCase, engine wakerunner.Runtime,
+	stepTimeout time.Duration, bind func([2]string), observeStart func(context.Context, wakeProcessCase, string, <-chan error) (chan struct{}, error)) ([2]string, [2]string) {
+	t.Helper()
 	gw, db, senderToken, runnerToken, binding := wakeProcessGateway(t, room)
 	sentAt := time.Now()
 	first := sendFixtureMentions(t, ctx, gw, room, senderToken, cases)
@@ -47,27 +75,36 @@ func exerciseWakeProcess(t *testing.T, ctx context.Context, room string, cases [
 		t.Fatalf("reconnected Chat MCP did not return the original send receipts: %v vs %v", first, retried)
 	}
 
-	transport := &lostWakeResponse{transport: gw.Client().Transport}
-	transport.drop.Store(true)
-	connect := func() *wakerunner.Client {
+	var wakes, turns [2]string
+	for i, entry := range cases {
+		status := wakeProcessReceipt(t, gw, room, senderToken, entry.eventID)
+		if status.State != "queued" || status.WakeID == "" {
+			t.Fatalf("MCP did not queue %s: %+v", entry.eventID, status)
+		}
+		wakes[i] = status.WakeID
+	}
+	if bind != nil {
+		bind(wakes)
+	}
+
+	connect := func(drop bool) (*wakerunner.Client, *lostWakeResponse) {
 		t.Helper()
+		conn := gw.Client().Transport.(*http.Transport).Clone()
+		t.Cleanup(conn.CloseIdleConnections)
+		transport := &lostWakeResponse{transport: conn}
+		transport.drop.Store(drop)
 		client, err := wakerunner.NewClient(&http.Client{Transport: transport}, gw.URL, room,
 			"target", runnerToken, "process-fixture-runner", binding)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return client
+		return client, transport
 	}
-	runner := wakerunner.Runner{Client: connect(), Runtime: engine, Journal: filepath.Join(t.TempDir(), "journal.json")}
+	client, firstConnection := connect(true)
+	runner := wakerunner.Runner{Client: client, Runtime: engine, Journal: filepath.Join(t.TempDir(), "journal.json")}
 
-	var turns, wakes [2]string
 	for i, entry := range cases {
-		queued := wakeProcessReceipt(t, gw, room, senderToken, entry.eventID)
-		if queued.State != "queued" || queued.WakeID == "" {
-			t.Fatalf("MCP did not queue %s: %+v", entry.eventID, queued)
-		}
-		wakes[i] = queued.WakeID
-		stepCtx, stop := context.WithTimeout(ctx, 25*time.Second)
+		stepCtx, stop := context.WithTimeout(ctx, stepTimeout)
 		defer stop()
 		result := make(chan error, 1)
 		go func() {
@@ -77,16 +114,9 @@ func exerciseWakeProcess(t *testing.T, ctx context.Context, room string, cases [
 			}
 			result <- err
 		}()
-		var request wakeProcessRequest
-		select {
-		case request = <-requests:
-		case err := <-result:
-			t.Fatalf("runner exited before model request for %s: %v", entry.eventID, err)
-		case <-stepCtx.Done():
-			t.Fatalf("timed out waiting for model request for %s (rejected=%d)", entry.eventID, rejected.Load())
-		}
-		if !strings.HasPrefix(request.input, "GooseCab delivery "+queued.WakeID+"\n") || !strings.HasSuffix(request.input, "\n"+entry.text) {
-			t.Fatalf("provider input was not bound to %s", entry.eventID)
+		release, err := observeStart(stepCtx, entry, wakes[i], result)
+		if err != nil {
+			t.Fatalf("could not verify a start for %s: %v", entry.eventID, err)
 		}
 		ticker := time.NewTicker(40 * time.Millisecond)
 		for turns[i] == "" {
@@ -101,11 +131,11 @@ func exerciseWakeProcess(t *testing.T, ctx context.Context, room string, cases [
 				t.Fatalf("runner finished before a started receipt for %s: %v", entry.eventID, err)
 			case <-stepCtx.Done():
 				ticker.Stop()
-				t.Fatalf("no started receipt before terminal provider frame for %s", entry.eventID)
+				t.Fatalf("no started receipt before allowing completion for %s", entry.eventID)
 			}
 		}
 		ticker.Stop()
-		close(request.release)
+		close(release)
 		var stepErr error
 		select {
 		case stepErr = <-result:
@@ -114,10 +144,11 @@ func exerciseWakeProcess(t *testing.T, ctx context.Context, room string, cases [
 		}
 		stop()
 		if i == 0 {
-			if !errors.Is(stepErr, wakerunner.ErrUnavailable) || transport.drop.Load() {
+			if !errors.Is(stepErr, wakerunner.ErrUnavailable) || firstConnection.drop.Load() {
 				t.Fatalf("expected a lost response after the first Gateway commit, got %v", stepErr)
 			}
-			runner.Client = connect()
+			firstConnection.transport.(*http.Transport).CloseIdleConnections()
+			runner.Client, _ = connect(false)
 		} else if stepErr != nil {
 			t.Fatalf("second delivery after reconnect: %v", stepErr)
 		}
@@ -130,9 +161,8 @@ func exerciseWakeProcess(t *testing.T, ctx context.Context, room string, cases [
 	if worked, err := runner.Step(ctx); worked || err != nil {
 		t.Fatalf("runner found duplicate work after both original turns: %t %v", worked, err)
 	}
-	if turns[0] == turns[1] || accepted.Load() != 2 || rejected.Load() != 0 {
-		t.Fatalf("want two distinct turns, two tool-free local requests and zero rejected requests: turns=%v calls=%d rejected=%d",
-			turns, accepted.Load(), rejected.Load())
+	if turns[0] == turns[1] {
+		t.Fatal("expected two distinct runtime turns")
 	}
 	events, err := db.EventsAfter(ctx, room, 0)
 	if err != nil {
@@ -158,20 +188,31 @@ func exerciseWakeProcess(t *testing.T, ctx context.Context, room string, cases [
 
 func wakeProcessGateway(t *testing.T, room string) (*httptest.Server, *store.Store, string, string, protocol.RunnerBinding) {
 	t.Helper()
-	t.Setenv("GOOSECAB_AGENT_TOKEN", fixtureLegacyToken)
+	newToken := func() string {
+		t.Helper()
+		var secret [32]byte
+		if _, err := rand.Read(secret[:]); err != nil {
+			t.Fatal(err)
+		}
+		return base64.RawURLEncoding.EncodeToString(secret[:])
+	}
+	t.Setenv("GOOSECAB_AGENT_TOKEN", newToken())
 	path := filepath.Join(t.TempDir(), "gateway.db")
 	db, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	sender, senderToken := roomChatFixtureMember("sender", 1, true, false)
-	target, _ := roomChatFixtureMember("target", 2, false, false)
-	human, _ := roomChatFixtureMember("fixture-human", 3, true, false)
-	grant, runnerToken := roomChatFixtureMember("runner", 4, false, false)
-	for _, member := range []*gateway.RoomChatMember{&sender, &target, &human} {
-		member.ExpiresAt = time.Now().Add(2 * time.Minute)
+	member := func(id string, write bool) (gateway.RoomChatMember, string) {
+		token := newToken()
+		hash := sha256.Sum256([]byte(token))
+		return gateway.RoomChatMember{ID: id, DisplayName: "Fixture " + id, TokenSHA256: hex.EncodeToString(hash[:]),
+			ExpiresAt: time.Now().Add(5 * time.Minute), Write: write}, token
 	}
+	sender, senderToken := member("sender", true)
+	target, _ := member("target", false)
+	human, _ := member("fixture-human", true)
+	grant, runnerToken := member("runner", false)
 	binding := protocol.RunnerBinding{Worker: "fixture-worker", Target: "process-local"}
 	target.Runner = &gateway.RoomChatRunner{RunnerBinding: binding, TokenSHA256: grant.TokenSHA256}
 	server := httptest.NewUnstartedServer(nil)

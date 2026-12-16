@@ -38,6 +38,19 @@ The script runs the Gateway/Chat MCP/Go runner integration with the repository's
 
 Two adjacent mentions must produce two app-server turn starts in the same thread, two local provider requests, and one reply linked to each original. The fixture holds each terminal frame until the Gateway records the real start. It repeats the Chat MCP send IDs, drops the first successful Gateway completion response, reconnects, and reads both turns from the same app-server history to check reply identity and tool-free execution. No account, user session, or hosted model is required. This exercises the Go integration on Mac. The standalone `wake-runner` command and hosted Codex inference have separate acceptance requirements.
 
+## Opt-in Codex acceptance with a hosted model
+
+Use the same Mac Go integration boundary with a native Codex CLI 0.170.0 executable and a model approved for a dedicated ChatGPT test identity. Provision a fresh mode-0700 HOME with `mktemp -d /tmp/goosecab-codex-hosted.XXXXXX`, then create its `.codex` directory with mode 0700. Sign in separately with that HOME and file-backed storage (`-c 'cli_auth_credentials_store="file"'`). Leave the temporary profile free of custom config files, hooks, plugins, previous sessions, and instructions. This command neither signs in nor inspects credentials itself. Use the module cache from the fixed-provider run so the test can build offline.
+
+```sh
+./scripts/test-codex-hosted-wake.sh --run-two-synthetic-turns \
+  /absolute/path/to/native-codex /tmp/goosecab-codex-hosted.XXXXXX approved-model-id
+```
+
+The separate build tag and command opt in to hosted inference. The runner can start only the two hard-coded messages in a disposable loopback room, once per original. It binds a fresh stdio thread to an empty workspace and verifies read-only policy, disabled tools and zero MCP. Seatbelt confines app-server writes to the temporary test paths, excludes the system account home, and admits HTTPS only to the public addresses resolved for the two pinned ChatGPT and auth endpoints. It uses system TLS verification. If authentication, endpoint routing, or isolation fails, stop the trial and keep the original restrictions.
+
+Acceptance requires two distinct actual turn starts, each with its own original-linked reply and the correct expected text, plus deduplication after a dropped completion receipt and tool-free recovery from the same thread. The harness counts Go turn starts and room replies. It does not inspect hosted HTTPS traffic or count requests within the Codex CLI. Keep the temporary profile and its sign-in private.
+
 ## Lifecycle and recovery
 
 The Gateway atomically stores the source post, private recipient records, and PR #14 queue rows. It does not apply the P1 heuristic cooldown to direct mentions. The sender's existing private receipt endpoint adds the wake ID, attempt, turn ID, reply event ID, and runner state. The protected activity page shows wake availability alongside WebSocket presence. A configured runner becomes offline after its registration lease expires. Unadapted agents appear as such in their mention receipts.
