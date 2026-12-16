@@ -20,6 +20,13 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 	const password = "synthetic-opencode-password"
 	settings := OpenCodeSettings{Workspace: t.TempDir(), Agent: "goosecab", Provider: "example", Model: "reply", Password: password}
 	model := openCodeModel{Provider: settings.Provider, ID: settings.Model, Variant: "default"}
+	wireModel := func(model openCodeModel) map[string]string {
+		wire := map[string]string{"providerID": model.Provider, "id": model.ID}
+		if model.Variant != "" {
+			wire["variant"] = model.Variant
+		}
+		return wire
+	}
 	id := "msg_" + key
 	var stateMu sync.Mutex
 	var submitted int
@@ -45,7 +52,7 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 		stateMu.Lock()
 		reportedModel := stepModel
 		stateMu.Unlock()
-		frame(w, "session.step.started", 4, map[string]any{"assistantMessageID": "msg_assistant", "agent": settings.Agent, "model": reportedModel})
+		frame(w, "session.step.started", 4, map[string]any{"assistantMessageID": "msg_assistant", "agent": settings.Agent, "model": wireModel(reportedModel)})
 		if !includeFinish {
 			return
 		}
@@ -88,7 +95,7 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 					t.Error("session creation did not pin location, model and deny-all")
 				}
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": session, "agent": settings.Agent, "model": reportedModel,
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": session, "agent": settings.Agent, "model": wireModel(reportedModel),
 				"location": map[string]string{"directory": settings.Workspace}, "permissions": permissions}})
 		case "/api/session/active":
 			_, _ = w.Write([]byte(`{"data":{}}`))
