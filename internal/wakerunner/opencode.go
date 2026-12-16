@@ -34,7 +34,7 @@ type OpenCodeSettings struct {
 type openCodeModel struct {
 	Provider string `json:"providerID"`
 	ID       string `json:"id"`
-	Variant  string `json:"variant,omitempty"`
+	Variant  string `json:"variant"`
 }
 
 type openCodeRule struct {
@@ -83,7 +83,7 @@ func StartOpenCode(ctx context.Context, settings OpenCodeSettings, session strin
 	}
 	settings.Workspace = workspace
 	r := &OpenCode{
-		settings: settings, session: session, model: openCodeModel{Provider: settings.Provider, ID: settings.Model},
+		settings: settings, session: session, model: openCodeModel{Provider: settings.Provider, ID: settings.Model, Variant: "default"},
 		client: &http.Client{
 			Transport:     &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, ResponseHeaderTimeout: 8 * time.Second},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -191,8 +191,19 @@ func (r *OpenCode) json(ctx context.Context, method, path string, input, out any
 	return nil
 }
 
-func denyAll(rules []openCodeRule) bool {
-	return len(rules) > 0 && rules[len(rules)-1] == openCodeDenyAll
+// OpenCode evaluates the last matching rule. A deny-only suffix through a
+// wildcard deny blocks every action, even if the server appends narrower denies.
+func openCodeAgentDeniesAll(rules []openCodeRule) bool {
+	for i := len(rules) - 1; i >= 0; i-- {
+		rule := rules[i]
+		if rule.Effect != "deny" {
+			return false
+		}
+		if rule == openCodeDenyAll {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *OpenCode) probeServer(ctx context.Context) error {
@@ -238,8 +249,8 @@ func (r *OpenCode) probeServer(ctx context.Context) error {
 	if err := r.json(ctx, http.MethodGet, path, nil, &agent); err != nil {
 		return err
 	}
-	if agent.Data.ID != r.settings.Agent || agent.Data.Mode != "primary" || !denyAll(agent.Data.Permissions) {
-		return errors.New("OpenCode did not confirm a primary Agent with a final deny-all rule")
+	if agent.Data.ID != r.settings.Agent || agent.Data.Mode != "primary" || !openCodeAgentDeniesAll(agent.Data.Permissions) {
+		return errors.New("OpenCode did not confirm a primary Agent with a deny-all suffix")
 	}
 	var mcp struct {
 		Data []struct{} `json:"data"`
@@ -280,7 +291,7 @@ func (r *OpenCode) probeSession(ctx context.Context) error {
 	}
 	s := session.Data
 	if s.ID != r.session || s.Parent != "" || s.Location.Directory != r.settings.Workspace ||
-		s.Agent != r.settings.Agent || s.Model != r.model || len(s.Permissions) != 1 || !denyAll(s.Permissions) {
+		s.Agent != r.settings.Agent || s.Model != r.model || len(s.Permissions) != 1 || s.Permissions[0] != openCodeDenyAll {
 		return errors.New("OpenCode session binding, model or deny-all permissions changed")
 	}
 	return nil

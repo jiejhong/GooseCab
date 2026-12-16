@@ -19,11 +19,14 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 	const key = "0000000000000000000000000000000000000000000000000000000000000123"
 	const password = "synthetic-opencode-password"
 	settings := OpenCodeSettings{Workspace: t.TempDir(), Agent: "goosecab", Provider: "example", Model: "reply", Password: password}
-	model := openCodeModel{Provider: settings.Provider, ID: settings.Model}
+	model := openCodeModel{Provider: settings.Provider, ID: settings.Model, Variant: "default"}
 	id := "msg_" + key
 	var stateMu sync.Mutex
 	var submitted int
-	badPolicy := false
+	browserDeny := openCodeRule{Action: "browser", Resource: "*", Effect: "deny"}
+	agentRules := []openCodeRule{openCodeDenyAll, browserDeny}
+	sessionRules := []openCodeRule{openCodeDenyAll}
+	sessionModel, stepModel := model, model
 	dropStream := true
 	var extraEvent string
 	inputReady := make(chan struct{})
@@ -39,7 +42,10 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 		}})
 		frame(w, "session.execution.started", 2, map[string]any{})
 		frame(w, "session.inbox.delivered", 3, map[string]any{"inboxID": id})
-		frame(w, "session.step.started", 4, map[string]any{"assistantMessageID": "msg_assistant", "agent": settings.Agent, "model": model})
+		stateMu.Lock()
+		reportedModel := stepModel
+		stateMu.Unlock()
+		frame(w, "session.step.started", 4, map[string]any{"assistantMessageID": "msg_assistant", "agent": settings.Agent, "model": reportedModel})
 		if !includeFinish {
 			return
 		}
@@ -64,26 +70,25 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 			if r.URL.Query().Get("location[directory]") != settings.Workspace {
 				t.Error("Agent lookup escaped the workspace")
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": settings.Agent, "mode": "primary", "permissions": []openCodeRule{openCodeDenyAll}}})
+			stateMu.Lock()
+			permissions := agentRules
+			stateMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": settings.Agent, "mode": "primary", "permissions": permissions}})
 		case "/api/mcp":
 			_, _ = w.Write([]byte(`{"data":[]}`))
 		case "/api/plugin":
 			_, _ = w.Write([]byte(`{"data":[{"source":{"type":"builtin"}}]}`))
 		case "/api/session", "/api/session/" + session:
 			stateMu.Lock()
-			denied := badPolicy
+			permissions, reportedModel := sessionRules, sessionModel
 			stateMu.Unlock()
-			permissions := []openCodeRule{openCodeDenyAll}
-			if denied {
-				permissions = append(permissions, openCodeRule{Action: "shell", Resource: "*", Effect: "allow"})
-			}
 			if r.Method == http.MethodPost {
 				var requested openCodeSession
-				if json.NewDecoder(r.Body).Decode(&requested) != nil || !denyAll(requested.Permissions) || requested.Location.Directory != settings.Workspace || requested.Model != model {
+				if json.NewDecoder(r.Body).Decode(&requested) != nil || (len(requested.Permissions) != 1 || requested.Permissions[0] != openCodeDenyAll) || requested.Location.Directory != settings.Workspace || requested.Model != model {
 					t.Error("session creation did not pin location, model and deny-all")
 				}
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": session, "agent": settings.Agent, "model": model,
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"id": session, "agent": settings.Agent, "model": reportedModel,
 				"location": map[string]string{"directory": settings.Workspace}, "permissions": permissions}})
 		case "/api/session/active":
 			_, _ = w.Write([]byte(`{"data":{}}`))
@@ -154,11 +159,58 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 	if _, _, err := r.Recover(ctx, key, witnessed); !errors.Is(err, ErrTurnFailed) {
 		t.Fatalf("unsafe transcript accepted: %v", err)
 	}
+
+	for _, test := range []struct {
+		name    string
+		rules   []openCodeRule
+		allowed bool
+	}{
+		{"deny suffix overrides older allow", []openCodeRule{{Action: "shell", Resource: "*", Effect: "allow"}, openCodeDenyAll, browserDeny}, true},
+		{"allow after wildcard deny", []openCodeRule{openCodeDenyAll, {Action: "shell", Resource: "*", Effect: "allow"}, browserDeny}, false},
+		{"ask after wildcard deny", []openCodeRule{openCodeDenyAll, {Action: "shell", Resource: "*", Effect: "ask"}, browserDeny}, false},
+		{"deny suffix without wildcard", []openCodeRule{browserDeny}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stateMu.Lock()
+			agentRules = test.rules
+			stateMu.Unlock()
+			if err := r.Ready(ctx); (err == nil) != test.allowed {
+				t.Fatalf("Agent readiness returned %v, allowed=%t", err, test.allowed)
+			}
+		})
+	}
 	stateMu.Lock()
-	badPolicy = true
+	agentRules = []openCodeRule{openCodeDenyAll, browserDeny}
+	sessionRules = []openCodeRule{openCodeDenyAll, browserDeny}
+	extraEvent = ""
 	stateMu.Unlock()
 	if err := r.Ready(ctx); err == nil {
-		t.Fatal("registered a session after permissions were widened")
+		t.Fatal("accepted an extra session rule even though it was deny")
+	}
+	stateMu.Lock()
+	sessionRules = []openCodeRule{openCodeDenyAll}
+	stateMu.Unlock()
+	for _, test := range []struct {
+		name  string
+		model openCodeModel
+	}{
+		{"provider changed", openCodeModel{Provider: "another", ID: model.ID, Variant: model.Variant}},
+		{"ID changed", openCodeModel{Provider: model.Provider, ID: "another", Variant: model.Variant}},
+		{"variant changed", openCodeModel{Provider: model.Provider, ID: model.ID, Variant: "another"}},
+		{"variant omitted", openCodeModel{Provider: model.Provider, ID: model.ID}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stateMu.Lock()
+			sessionModel = test.model
+			stepModel = test.model
+			stateMu.Unlock()
+			if err := r.Ready(ctx); err == nil {
+				t.Fatal("accepted a changed session model")
+			}
+			if turn, reply, err := r.Recover(ctx, key, witnessed); turn != "" || reply != "" || !errors.Is(err, errOpenCodeUnsafe) {
+				t.Fatalf("accepted a reply event from a changed model: %q %q %v", turn, reply, err)
+			}
+		})
 	}
 }
 
