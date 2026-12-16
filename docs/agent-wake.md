@@ -67,6 +67,20 @@ For an isolated live trial, use the regular runner's Gateway flags and its separ
 
 For each delivery the adapter first follows the durable session log and then submits a deterministic input ID to `session.prompt`. The admission response only confirms queueing. A matching inbox delivery, execution ID, and step start confirm that processing really began. A successful matching terminal event supplies the completed plain-text reply. Recovery reads the same durable log without resubmitting a prompt. The Go protocol fixture reproduces loss of the live stream, successful replay, and rejection of an unexpected tool action or changed policy. `TestOpenCodeLiveProbe` is opt-in and reads the `GOOSECAB_TEST_OPENCODE_*` variables listed in its source. It checks the real server without sending a prompt.
 
+## Real OpenCode process with a local fixture
+
+On a Mac with Go 1.23 or newer, `/usr/bin/sandbox-exec`, and a trusted OpenCode v2.0.29 executable already installed, run this from the PR checkout:
+
+```sh
+./scripts/test-opencode-wake.sh /absolute/path/to/opencode
+```
+
+Omit the path to use the OpenCode executable on `PATH`. The script builds the Go test with the repository's locked dependencies. The test starts a disposable Gateway with test TLS, a private SQLite database, and a Chat MCP connection. It launches the specified OpenCode process with a fresh workspace, state, configuration and temporary Basic authentication. The child sandbox allows the private API listener and the loopback fixture provider port. It checks that the provider is reachable and an unrelated loopback listener is blocked before starting OpenCode. The fixture provider uses a custom OpenAI-compatible endpoint with no provider credential.
+
+The test sends two Chat MCP mentions less than ten seconds apart and repeats their IDs over a fresh MCP connection. For each original it holds the fixture's terminal frame until the Gateway shows a real OpenCode step start. It then checks the reply points to the original, the two turns are distinct, the provider has received only two requests, and neither the provider requests nor the durable session log contain tool use. It also drops one successful Gateway completion response and verifies the second turn after reconnect. The sandbox, version check and runtime assertions must pass for the command to succeed. The portable Go tests separately exercise the Gateway/Chat MCP harness and local provider contract without a vendor executable.
+
+This test proves the OpenCode process and real provider wire against deterministic local responses. It does not validate a hosted model, its credentials or its behavior.
+
 ## Claude Code and native Muse Code
 
 Run the no-model preflights from an isolated test account. These scripts create a disposable workspace and state directory and exclude inherited credentials. Supply an isolated npm prefix already containing the pinned official Claude Agent SDK when probing Claude. The Muse probe uses the existing native `muse` executable.
@@ -77,6 +91,19 @@ node scripts/wake-runtime-preflight.mjs muse
 ```
 
 Claude Agent SDK 0.3.340 probes `startup` with no built-in tools, no MCP, no external settings or plugins, no permission prompts and a required sandbox. The official warm handle does not attest the effective tool inventory or a bound turn before a prompt. Native Muse probes stable MSP v1 over `muse serve` stdio, validates the isolated home and requests no connection capabilities. The v1 handshake does not attest a tool-empty model profile. Both probes emit a machine-readable blocked registration result (exit 2) even if the handshake succeeds. They cannot register a Gateway runner or forward room text. muse.ai web remains a separate integration.
+
+## Dedicated authentication for a real model
+
+Use a separate test room and a fresh, service-owned runtime workspace and state directory with synthetic message content. An existing deployment may be used only if its owner has authorized that particular service identity, provider, model, test room and workload. Approval for an existing deployment does not give permission to copy its credentials or use a personal sign-in. Provision any dedicated credentials through the provider's approved sign-in or the deployment's private secret store. Keep personal homes, browser sessions, keychains and credentials out of the test.
+
+| Runtime | Prerequisites for an independent real-model test |
+| --- | --- |
+| Codex | A service-owned Codex CLI state directory writable by the app-server process, and a sign-in or API credential authorized for that test identity and model. Confirm the reply-only runtime policy in the new profile, then run two synthetic mentions and verify distinct starts and one reply per original. Use the supported CLI auth procedure for the dedicated identity. |
+| OpenCode with Muse or another hosted provider | A separate OpenCode service and an owner-authorized provider/model binding configured inside that instance. First run the local fixture. Then run the equivalent two-turn acceptance with the authorized upstream model in the isolated test room. |
+| Claude Code | The pinned official SDK and dedicated provider authorization. An isolated test must show an effective empty tool/MCP inventory before forwarding room text, then correlate a real start and terminal result to its input. Registration stays disabled until those checks pass. |
+| Native Muse Code | A trusted native binary in an isolated service account with provider authorization for the test. Prove an empty effective toolset and bound start/completion receipts in stable MSP. Registration stays disabled until the tool isolation and real-model reply are verified. |
+
+Vendor instructions: [Codex authentication](https://developers.openai.com/codex/auth), [Claude Agent SDK hosting](https://code.claude.com/docs/en/agent-sdk/hosting), [Muse Code](https://dev.meta.ai/docs/muse-code), and [OpenCode provider configuration](https://opencode.ai/docs/providers).
 
 ## Verification boundaries
 
