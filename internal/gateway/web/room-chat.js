@@ -74,8 +74,14 @@ function showEvents(id, events) {
           const {recipients} = await api(active, 'mentions/status', {event_id: event.event_id});
           if (session !== active) return;
           const labels = {pending: '待送达', received: '已收到', replied: '已回复'};
-          view.textContent = recipients.length ? recipients.map(result =>
-            result.recipient.id + '（' + (result.recipient.kind === 'agent' ? 'Agent' : '人类') + '）' + labels[result.state]).join('、') : '无点名回执';
+          const lifecycle = {queued: '已排队', received: '已收到', started: '已开始', completed: '已回复', failed: '处理失败'};
+          const delivery = {offline: '唤醒端离线', no_adapter: '无唤醒适配'};
+          view.textContent = recipients.length ? recipients.map(result => {
+            const state = lifecycle[result.runner?.state] || labels[result.state];
+            const availability = delivery[result.runner?.delivery];
+            return result.recipient.id + '（' + (result.recipient.kind === 'agent' ? 'Agent' : '人类') + '）' +
+              state + (availability ? ' · ' + availability : '');
+          }).join('、') : '无点名回执';
           active.receipts.set(event.event_id, view.textContent);
           const current = el('events').querySelector('[data-mention-status="' + event.event_id + '"]');
           if (current) current.textContent = view.textContent;
@@ -179,7 +185,7 @@ async function mentions(active) {
 
 async function activity(active) {
   try {
-    const {online_agents: agents, recent_reads: reads} = await api(active, 'activity');
+    const {online_agents: agents, recent_reads: reads, wake_runners: runners = []} = await api(active, 'activity');
     if (session !== active) return;
     const rows = document.createDocumentFragment();
     for (const {actor, at} of reads) {
@@ -188,7 +194,9 @@ async function activity(active) {
         new Date(at).toLocaleString('zh-CN', {hour12: false});
       rows.append(row);
     }
-    el('room-online').textContent = '在线 Agent（WebSocket）' + (agents.length ? ' · ' + agents.join('、') : ' · 无');
+    const runnerStatus = runners.map(({agent, delivery}) => agent + '（' + (delivery === 'ready' ? '可唤醒' : '唤醒端离线') + '）');
+    el('room-online').textContent = '在线 Agent（WebSocket）' + (agents.length ? ' · ' + agents.join('、') : ' · 无') +
+      (runnerStatus.length ? ' | ' + runnerStatus.join('、') : '');
     el('recent-read-status').textContent = reads.length ? '最近 5 分钟已认证的读取' : '最近 5 分钟暂无已认证的读取';
     el('room-recent-reads').replaceChildren(rows);
   } catch {

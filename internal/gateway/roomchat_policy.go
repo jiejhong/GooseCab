@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,13 +38,19 @@ type RoomChatRoom struct {
 	Agents                          []RoomChatMember `json:"agents"`
 }
 
+type RoomChatRunner struct {
+	protocol.RunnerBinding
+	TokenSHA256 string `json:"token_sha256"`
+}
+
 type RoomChatMember struct {
-	ID          string    `json:"id"`
-	DisplayName string    `json:"display_name"`
-	TokenSHA256 string    `json:"token_sha256"`
-	ExpiresAt   time.Time `json:"expires_at"`
-	Write       bool      `json:"write"`
-	Broadcast   bool      `json:"broadcast"`
+	Runner      *RoomChatRunner `json:"wake_runner,omitempty"`
+	ID          string          `json:"id"`
+	DisplayName string          `json:"display_name"`
+	TokenSHA256 string          `json:"token_sha256"`
+	ExpiresAt   time.Time       `json:"expires_at"`
+	Write       bool            `json:"write"`
+	Broadcast   bool            `json:"broadcast"`
 }
 
 type roomChatPolicy struct {
@@ -59,6 +66,8 @@ type roomChatGrants struct {
 	trackMentions  bool
 	agentPosts     bool
 	members        map[protocol.Actor]RoomChatMember
+	runners        map[string]protocol.RunnerBinding
+	runnerTokens   map[string][32]byte
 }
 
 func ReadRoomChatConfig(filename string) (RoomChatConfig, error) {
@@ -107,6 +116,8 @@ func newRoomChatPolicy(config RoomChatConfig, legacy string) (*roomChatPolicy, e
 		grants := roomChatGrants{readOnly: room.ReadOnly, legacyAudience: room.LegacyReadersMayReadNewMessages, members: make(map[protocol.Actor]RoomChatMember)}
 		grants.trackMentions = room.TrackMentionReceipts
 		grants.agentPosts = room.AgentMentionPosts
+		grants.runners = make(map[string]protocol.RunnerBinding)
+		grants.runnerTokens = make(map[string][32]byte)
 		for _, group := range []struct {
 			kind    string
 			members []RoomChatMember
@@ -123,6 +134,19 @@ func newRoomChatPolicy(config RoomChatConfig, legacy string) (*roomChatPolicy, e
 					return nil, fmt.Errorf("invalid room chat member at room %d entry %d", i+1, j+1)
 				}
 				digests[digest] = true
+				if run := member.Runner; run != nil {
+					key := strings.ToLower(run.TokenSHA256)
+					value, decodeErr := hex.DecodeString(key)
+					if group.kind != "agent" || room.ReadOnly || !room.TrackMentionReceipts ||
+						!runnerIdentifier(run.Worker) || !runnerIdentifier(run.Target) ||
+						decodeErr != nil || len(value) != sha256.Size || digests[key] ||
+						key == hex.EncodeToString(reserved.Shared[:]) {
+						return nil, fmt.Errorf("invalid wake runner at room %d entry %d", i+1, j+1)
+					}
+					digests[key] = true
+					grants.runners[actor.ID] = run.RunnerBinding
+					grants.runnerTokens[actor.ID] = [32]byte(value)
+				}
 				auth.Credentials = append(auth.Credentials, humanauth.Credential{
 					HumanID: member.ID, TokenSHA256: digest, ExpiresAt: member.ExpiresAt,
 					Rooms: map[string]humanauth.RoomGrants{room.ID: {Read: true, Write: member.Write}},
@@ -177,4 +201,17 @@ func decodeRoomChatJSON(r io.Reader, target any) error {
 		return errors.New("expected a single JSON object")
 	}
 	return nil
+}
+
+func runnerIdentifier(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for _, ch := range s {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
+			ch == '-' || ch == '_' || ch == '.') {
+			return false
+		}
+	}
+	return true
 }

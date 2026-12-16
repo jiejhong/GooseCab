@@ -49,8 +49,9 @@ func (c *RoomChat) postAgentRoomChat(ctx context.Context, event *protocol.Event,
 		if original == nil || original.Type != "chat.message" {
 			return false, errors.New("reply is outside this room's chat history")
 		}
+		recipients = wakeReplyRecipient(original, event.Actor, settings, time.Now())
 	}
-	if err := c.ws.Store.AppendTrackedRoomChat(ctx, event, recipients, ""); err != nil {
+	if err := c.ws.Store.AppendTrackedRoomChat(ctx, event, recipients, "", settings.runners); err != nil {
 		return false, err
 	}
 	c.ws.Bus.Publish(*event)
