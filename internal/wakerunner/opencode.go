@@ -19,7 +19,7 @@ import (
 )
 
 // This API is versioned separately from the older /session (v1) API.
-// The implementation uses v2.0.29's durable session log, not the volatile feed.
+// Standalone v2.0.29 servers stream events and persist the message projection.
 const OpenCodeVersion = "2.0.29"
 
 var (
@@ -59,7 +59,8 @@ type openCodeSession struct {
 	Model       openCodeModel  `json:"model"`
 	Permissions []openCodeRule `json:"permissions"`
 	Location    struct {
-		Directory string `json:"directory"`
+		Directory   string `json:"directory"`
+		WorkspaceID string `json:"workspaceID"`
 	} `json:"location"`
 }
 
@@ -117,24 +118,13 @@ func StartOpenCode(ctx context.Context, settings OpenCodeSettings, session strin
 	if err = r.probeSession(ctx); err != nil {
 		return nil, err
 	}
-	log, err := r.log(ctx, false)
+	stream, err := r.subscribe(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer log.body.Close()
-	for {
-		event, err := log.next()
-		if err == io.EOF {
-			return nil, errors.New("OpenCode did not confirm the replay watermark")
-		}
-		if err != nil {
-			return nil, err
-		}
-		if event.Kind == "log.synced" {
-			ready = true
-			return r, nil
-		}
-	}
+	stream.close()
+	ready = true
+	return r, nil
 }
 
 func validOpenCodeSession(s string) bool {
@@ -161,7 +151,7 @@ func (r *OpenCode) request(ctx context.Context, method, path string, input any, 
 	if input != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if strings.Contains(path, "/log?") {
+	if path == "/api/event" {
 		req.Header.Set("Accept", "text/event-stream")
 	}
 	if auth {
@@ -290,7 +280,7 @@ func (r *OpenCode) probeSession(ctx context.Context) error {
 		return err
 	}
 	s := session.Data
-	if s.ID != r.session || s.Parent != "" || s.Location.Directory != r.settings.Workspace ||
+	if s.ID != r.session || s.Parent != "" || s.Location.Directory != r.settings.Workspace || s.Location.WorkspaceID != "" ||
 		s.Agent != r.settings.Agent || s.Model != r.model || len(s.Permissions) != 1 || s.Permissions[0] != openCodeDenyAll {
 		return errors.New("OpenCode session binding, model or deny-all permissions changed")
 	}
@@ -311,129 +301,112 @@ func (r *OpenCode) Start(ctx context.Context, key, text string, started func(str
 	if err := r.Ready(ctx); err != nil {
 		return "", err
 	}
-	var active struct {
-		Data map[string]json.RawMessage `json:"data"`
-	}
-	if err := r.json(ctx, http.MethodGet, "/api/session/active", nil, &active); err != nil {
-		return "", err
-	}
-	if active.Data == nil || active.Data[r.session] != nil {
-		return "", errors.New("OpenCode session must be idle before a wake")
-	}
-	log, err := r.log(ctx, true)
+	stream, err := r.subscribe(ctx)
 	if err != nil {
 		return "", err
 	}
-	defer log.body.Close()
-	// Establish the replay-to-live boundary before admitting this message.
-	// A reused input identity is reconciled read-only by Recover.
+	defer stream.close()
+
 	messageID := "msg_" + key
-	for {
-		event, err := log.next()
-		if err != nil {
-			return "", err
-		}
-		if event.Data.Inbox == messageID {
-			return "", errors.New("OpenCode input already exists in session history")
-		}
-		if event.Kind == "log.synced" {
-			break
-		}
-	}
-	var result struct {
-		Data struct {
-			ID       string `json:"id"`
-			Session  string `json:"sessionID"`
-			Type     string `json:"type"`
-			Delivery string `json:"delivery"`
-		} `json:"data"`
-	}
-	input := map[string]any{"id": messageID, "text": wakeMarker(key) + text, "delivery": "queue", "resume": true}
-	if err = r.json(ctx, http.MethodPost, r.sessionPath()+"/prompt", input, &result); err != nil {
+	if err := r.checkIdle(ctx, messageID); err != nil {
 		return "", err
 	}
-	if result.Data.ID != messageID || result.Data.Session != r.session || result.Data.Type != "user" || result.Data.Delivery != "queue" {
-		return "", errors.New("OpenCode did not acknowledge the exact queued input")
+	prompt := wakeMarker(key) + text
+	input := map[string]any{"id": messageID, "text": prompt, "delivery": "queue", "resume": true}
+	var admission struct {
+		Data openCodeInboxItem `json:"data"`
 	}
-	// Interrupt only our bound session on cancellation or a forbidden event.
-	// A dropped transport is recovered by reading the durable log.
-	_, reply, err := r.result(log, messageID, "", started, false)
+	if err = r.json(ctx, http.MethodPost, r.sessionPath()+"/prompt", input, &admission); err != nil {
+		return "", err
+	}
+	if !admission.Data.matches(r.session, messageID, prompt) {
+		return "", errOpenCodeUnsafe
+	}
+
+	// The live feed is already subscribed when the input enters the inbox. The
+	// committed assistant projection supplies the same identity after a restart.
+	turn, err := r.liveTurn(stream, messageID, prompt, started)
+	if err == nil {
+		_, reply, readErr := r.recoverProjection(ctx, messageID, turn)
+		return reply, readErr
+	}
 	if ctx.Err() != nil || errors.Is(err, errOpenCodeUnsafe) {
 		interruptCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = r.json(interruptCtx, http.MethodPost, r.sessionPath()+"/interrupt", nil, nil)
 	}
-	return reply, err
+	return "", err
 }
 
 func (r *OpenCode) Recover(ctx context.Context, key, turn string) (string, string, error) {
 	if !openCodeWakeKey.MatchString(key) {
 		return "", "", ErrTurnFailed
 	}
-	log, err := r.log(ctx, false)
-	if err != nil {
+	if err := r.Ready(ctx); err != nil {
 		return "", "", ErrRuntimePending
 	}
-	defer log.body.Close()
-	return r.result(log, "msg_"+key, turn, nil, true)
+	return r.recoverProjection(ctx, "msg_"+key, turn)
 }
 
 var errOpenCodeUnsafe = fmt.Errorf("%w: OpenCode reported a foreign input, changed policy or non-conversation action", ErrTurnFailed)
 
 type openCodeEvent struct {
-	Kind      string `json:"type"`
-	Aggregate string `json:"aggregateID"`
-	ID        string `json:"id"`
-	Durable   struct {
+	Kind    string `json:"type"`
+	ID      string `json:"id"`
+	Durable *struct {
 		Aggregate string `json:"aggregateID"`
 		Seq       int64  `json:"seq"`
 	} `json:"durable"`
-	Data struct {
-		Session   string        `json:"sessionID"`
-		Inbox     string        `json:"inboxID"`
-		Assistant string        `json:"assistantMessageID"`
-		Agent     string        `json:"agent"`
-		Model     openCodeModel `json:"model"`
-		Item      struct {
-			Type     string `json:"type"`
-			Delivery string `json:"delivery"`
-			Payload  struct {
-				Text string `json:"text"`
-			} `json:"payload"`
-		} `json:"item"`
-		Finish string `json:"finish"`
-		Text   string `json:"text"`
-	} `json:"data"`
+	Location *struct {
+		Directory   string `json:"directory"`
+		WorkspaceID string `json:"workspaceID"`
+	} `json:"location"`
+	Data json.RawMessage `json:"data"`
 }
 
-type openCodeLog struct {
+type openCodeStream struct {
 	body    io.ReadCloser
+	cancel  context.CancelFunc
 	scanner *bufio.Scanner
-	session string
 	count   int
-	seq     int64
 }
 
-func (r *OpenCode) log(ctx context.Context, follow bool) (*openCodeLog, error) {
-	path := "/api/experimental/session/" + r.session + "/log?follow=" + fmt.Sprint(follow)
-	res, err := r.request(ctx, http.MethodGet, path, nil, true)
+func (r *OpenCode) subscribe(ctx context.Context) (*openCodeStream, error) {
+	subCtx, cancel := context.WithCancel(ctx)
+	timeout := time.AfterFunc(8*time.Second, cancel)
+	res, err := r.request(subCtx, http.MethodGet, "/api/event", nil, true)
 	if err != nil {
+		timeout.Stop()
+		cancel()
 		return nil, err
 	}
 	mimeType, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	if res.StatusCode != http.StatusOK || mimeType != "text/event-stream" {
+		timeout.Stop()
+		cancel()
 		res.Body.Close()
-		return nil, errors.New("OpenCode durable session event stream unavailable")
+		return nil, errors.New("OpenCode live event stream unavailable")
 	}
 	scan := bufio.NewScanner(res.Body)
 	scan.Buffer(make([]byte, 16<<10), 256<<10)
-	return &openCodeLog{body: res.Body, scanner: scan, session: r.session, seq: -1}, nil
+	stream := &openCodeStream{body: res.Body, cancel: cancel, scanner: scan}
+	connected, err := stream.next()
+	if !timeout.Stop() || err != nil || connected.Kind != "server.connected" {
+		stream.close()
+		return nil, errors.New("OpenCode event stream did not confirm subscription")
+	}
+	return stream, nil
 }
 
-func (l *openCodeLog) next() (openCodeEvent, error) {
+func (s *openCodeStream) close() {
+	s.cancel()
+	_ = s.body.Close()
+}
+
+func (s *openCodeStream) next() (openCodeEvent, error) {
 	var data []byte
-	for l.scanner.Scan() {
-		line := l.scanner.Text()
+	for s.scanner.Scan() {
+		line := s.scanner.Text()
 		if field, value, ok := strings.Cut(line, ":"); ok && field == "data" {
 			if len(data)+len(value) > 256<<10 {
 				return openCodeEvent{}, errors.New("OpenCode event is too large")
@@ -445,122 +418,97 @@ func (l *openCodeLog) next() (openCodeEvent, error) {
 		if line != "" || len(data) == 0 {
 			continue
 		}
-		l.count++
+		s.count++
 		var event openCodeEvent
-		if l.count > 50000 || json.Unmarshal(data, &event) != nil || event.Kind == "" {
-			return event, errors.New("OpenCode replay cannot be verified")
+		if s.count > 50000 || json.Unmarshal(data, &event) != nil || event.Kind == "" {
+			return event, errors.New("OpenCode live event cannot be decoded")
 		}
-		if event.Kind == "log.synced" {
-			if event.Aggregate != l.session {
-				return event, errOpenCodeUnsafe
-			}
-			return event, nil
-		}
-		if event.Durable.Aggregate != l.session || event.Data.Session != l.session || event.Durable.Seq <= l.seq {
-			return event, errOpenCodeUnsafe
-		}
-		l.seq = event.Durable.Seq
 		return event, nil
 	}
-	if err := l.scanner.Err(); err != nil {
-		return openCodeEvent{}, errors.New("OpenCode log disconnected")
+	if s.scanner.Err() != nil {
+		return openCodeEvent{}, errors.New("OpenCode event stream disconnected")
 	}
 	return openCodeEvent{}, io.EOF
 }
 
-func (r *OpenCode) result(log *openCodeLog, messageID, previousTurn string, started func(string) error, replay bool) (string, string, error) {
-	var admitted, delivered, finished, synced bool
-	var turn, assistant, reply string
+func (r *OpenCode) liveTurn(stream *openCodeStream, messageID, prompt string, started func(string) error) (string, error) {
+	var enqueued, executing, delivered bool
+	var turn string
+	sequence := int64(-1)
 	for {
-		event, err := log.next()
+		event, err := stream.next()
 		if err != nil {
-			if !replay || errors.Is(err, errOpenCodeUnsafe) {
-				return "", "", err
+			return "", err
+		}
+		if !strings.HasPrefix(event.Kind, "session.") {
+			continue
+		}
+		var scope struct{ SessionID string }
+		if err := json.Unmarshal(event.Data, &scope); err != nil {
+			return "", errors.New("OpenCode live session event cannot be decoded")
+		}
+		if scope.SessionID != r.session && (event.Durable == nil || event.Durable.Aggregate != r.session) {
+			continue
+		}
+		if scope.SessionID != r.session || (event.Location != nil &&
+			(event.Location.Directory != r.settings.Workspace || event.Location.WorkspaceID != "")) {
+			return "", errOpenCodeUnsafe
+		}
+		if event.Durable != nil {
+			if event.Durable.Aggregate != r.session || event.Durable.Seq <= sequence {
+				return "", errOpenCodeUnsafe
 			}
-			if !synced || admitted {
-				return "", "", ErrRuntimePending
-			}
-			return "", "", ErrTurnFailed
+			sequence = event.Durable.Seq
+		}
+		var data struct {
+			InboxID, AssistantMessageID, Agent string
+			Model                              openCodeModel
+			Item                               openCodeInput
 		}
 		switch event.Kind {
-		case "log.synced":
-			synced = true
-		case "session.execution.started":
-			if delivered {
-				return "", "", errOpenCodeUnsafe
+		case "session.inbox.enqueued", "session.inbox.delivered", "session.step.started":
+			if json.Unmarshal(event.Data, &data) != nil {
+				return "", errOpenCodeUnsafe
 			}
-			turn = event.ID
+		}
+		switch event.Kind {
 		case "session.inbox.enqueued":
-			if event.Data.Inbox == messageID {
-				item := event.Data.Item
-				if admitted || item.Type != "user" || item.Delivery != "queue" ||
-					!strings.HasPrefix(item.Payload.Text, wakeMarker(strings.TrimPrefix(messageID, "msg_"))) {
-					return "", "", errOpenCodeUnsafe
-				}
-				admitted = true
-			} else if admitted {
-				return "", "", errOpenCodeUnsafe
+			if event.Durable == nil || enqueued || data.InboxID != messageID || !data.Item.matches(prompt) {
+				return "", errOpenCodeUnsafe
 			}
-		case "session.inbox.cancelled":
-			if event.Data.Inbox == messageID {
-				return "", "", ErrTurnFailed
+			enqueued = true
+		case "session.execution.started":
+			if event.Durable == nil || !enqueued || executing || !openCodeID.MatchString(event.ID) {
+				return "", errOpenCodeUnsafe
 			}
+			executing = true
 		case "session.inbox.delivered":
-			if event.Data.Inbox != messageID {
-				if admitted {
-					return "", "", errOpenCodeUnsafe
-				}
-				continue
-			}
-			if delivered || !admitted || !openCodeID.MatchString(turn) || (previousTurn != "" && previousTurn != turn) {
-				return "", "", errOpenCodeUnsafe
+			if event.Durable == nil || !executing || delivered || data.InboxID != messageID {
+				return "", errOpenCodeUnsafe
 			}
 			delivered = true
 		case "session.step.started":
-			if !delivered {
-				continue
+			if event.Durable == nil || !delivered || turn != "" || !validOpenCodeMessage(data.AssistantMessageID) ||
+				data.Agent != r.settings.Agent || data.Model != r.model {
+				return "", errOpenCodeUnsafe
 			}
-			if assistant != "" || !openCodeID.MatchString(event.Data.Assistant) ||
-				event.Data.Agent != r.settings.Agent || event.Data.Model != r.model {
-				return "", "", errOpenCodeUnsafe
-			}
-			assistant = event.Data.Assistant
-			if started != nil {
-				if err = started(turn); err != nil {
-					return "", "", err
-				}
-			}
-		case "session.text.ended":
-			if !delivered {
-				continue
-			}
-			if event.Data.Assistant != assistant || assistant == "" || len(reply)+len(event.Data.Text) > 4096 {
-				return "", "", errOpenCodeUnsafe
-			}
-			reply += event.Data.Text
-		case "session.step.ended":
-			if delivered {
-				finished = assistant != "" && event.Data.Assistant == assistant && event.Data.Finish == "stop"
+			turn = data.AssistantMessageID
+			if err = started(turn); err != nil {
+				return "", err
 			}
 		case "session.execution.succeeded":
-			if delivered {
-				if !finished || strings.TrimSpace(reply) == "" {
-					return "", "", ErrTurnFailed
-				}
-				return turn, reply, nil
+			if event.Durable == nil || turn == "" {
+				return "", errOpenCodeUnsafe
 			}
-			turn = ""
-		case "session.execution.failed", "session.execution.interrupted", "session.step.failed":
-			if delivered {
-				return "", "", ErrTurnFailed
-			}
-			turn = ""
+			return turn, nil
+		case "session.inbox.cancelled", "session.execution.failed", "session.execution.interrupted", "session.step.failed":
+			return "", ErrTurnFailed
 		default:
-			if admitted && (strings.HasPrefix(event.Kind, "session.tool.") ||
-				strings.HasPrefix(event.Kind, "session.shell.") || event.Kind == "session.skill.activated" ||
-				event.Kind == "session.permissions" || event.Kind == "session.moved" ||
-				event.Kind == "session.agent.selected" || event.Kind == "session.model.selected") {
-				return "", "", errOpenCodeUnsafe
+			if strings.HasPrefix(event.Kind, "session.tool.") || strings.HasPrefix(event.Kind, "session.shell.") ||
+				event.Kind == "session.skill.activated" || event.Kind == "session.permissions" || event.Kind == "session.moved" ||
+				event.Kind == "session.agent.selected" || event.Kind == "session.model.selected" ||
+				event.Kind == "session.inbox.delivery.changed" || strings.HasPrefix(event.Kind, "session.revert.") {
+				return "", errOpenCodeUnsafe
 			}
 		}
 	}

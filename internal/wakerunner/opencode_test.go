@@ -1,10 +1,12 @@
 package wakerunner
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,34 +36,16 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 	agentRules := []openCodeRule{openCodeDenyAll, browserDeny}
 	sessionRules := []openCodeRule{openCodeDenyAll}
 	sessionModel, stepModel := model, model
-	dropStream := true
-	var extraEvent string
+	var toolProjected bool
 	inputReady := make(chan struct{})
-	frame := func(w http.ResponseWriter, kind string, seq int, data map[string]any) {
-		data["sessionID"] = session
+	const assistantID = "msg_fixture_assistant"
+	prompt := wakeMarker(key) + "synthetic input"
+	payload := map[string]any{"text": prompt}
+	frame := func(w http.ResponseWriter, kind, owner string, seq int, data map[string]any) {
+		data["sessionID"] = owner
 		value, _ := json.Marshal(map[string]any{"type": kind, "id": fmt.Sprintf("evt_%d", seq),
-			"durable": map[string]any{"aggregateID": session, "seq": seq}, "data": data})
+			"durable": map[string]any{"aggregateID": owner, "seq": seq}, "data": data})
 		fmt.Fprintf(w, "data: %s\n\n", value)
-	}
-	logResult := func(w http.ResponseWriter, includeFinish bool, extra string) {
-		frame(w, "session.inbox.enqueued", 1, map[string]any{"inboxID": id, "item": map[string]any{
-			"type": "user", "delivery": "queue", "payload": map[string]any{"text": wakeMarker(key) + "synthetic input"},
-		}})
-		frame(w, "session.execution.started", 2, map[string]any{})
-		frame(w, "session.inbox.delivered", 3, map[string]any{"inboxID": id})
-		stateMu.Lock()
-		reportedModel := stepModel
-		stateMu.Unlock()
-		frame(w, "session.step.started", 4, map[string]any{"assistantMessageID": "msg_assistant", "agent": settings.Agent, "model": wireModel(reportedModel)})
-		if !includeFinish {
-			return
-		}
-		if extra != "" {
-			frame(w, extra, 5, map[string]any{})
-		}
-		frame(w, "session.text.ended", 6, map[string]any{"assistantMessageID": "msg_assistant", "text": "fixture response"})
-		frame(w, "session.step.ended", 7, map[string]any{"assistantMessageID": "msg_assistant", "finish": "stop"})
-		frame(w, "session.execution.succeeded", 8, map[string]any{})
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
@@ -99,12 +83,14 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 				"location": map[string]string{"directory": settings.Workspace}, "permissions": permissions}})
 		case "/api/session/active":
 			_, _ = w.Write([]byte(`{"data":{}}`))
+		case "/api/session/" + session + "/inbox":
+			_, _ = w.Write([]byte(`{"data":[]}`))
 		case "/api/session/" + session + "/prompt":
 			var input struct {
 				ID, Text, Delivery string
 				Resume             bool
 			}
-			if json.NewDecoder(r.Body).Decode(&input) != nil || input.ID != id || input.Text != wakeMarker(key)+"synthetic input" || input.Delivery != "queue" || !input.Resume {
+			if json.NewDecoder(r.Body).Decode(&input) != nil || input.ID != id || input.Text != prompt || input.Delivery != "queue" || !input.Resume {
 				t.Error("unexpected queue admission input")
 			}
 			stateMu.Lock()
@@ -113,26 +99,67 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 				close(inputReady)
 			}
 			stateMu.Unlock()
-			fmt.Fprintf(w, `{"data":{"id":%q,"sessionID":%q,"type":"user","delivery":"queue"}}`, id, session)
-		case "/api/experimental/session/" + session + "/log":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"id": id, "sessionID": session, "type": "user", "delivery": "queue", "payload": payload,
+			}})
+		case "/api/event":
 			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"server.connected\",\"data\":{}}\n\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-inputReady:
+			case <-r.Context().Done():
+				return
+			}
+			frame(w, "session.step.started", "ses_other", 400, map[string]any{"assistantMessageID": "msg_foreign", "model": "not relevant"})
+			frame(w, "session.inbox.enqueued", session, 1, map[string]any{"inboxID": id, "item": map[string]any{
+				"type": "user", "delivery": "queue", "payload": payload,
+			}})
+			frame(w, "session.execution.started", session, 2, map[string]any{})
+			frame(w, "session.inbox.delivered", session, 3, map[string]any{"inboxID": id})
 			stateMu.Lock()
-			n, drop, extra := submitted, dropStream, extraEvent
+			reportedModel := stepModel
 			stateMu.Unlock()
-			if r.URL.Query().Get("follow") == "true" {
-				fmt.Fprintf(w, "data: {\"type\":\"log.synced\",\"aggregateID\":%q}\n\n", session)
-				w.(http.Flusher).Flush()
-				select {
-				case <-inputReady:
-				case <-r.Context().Done():
-					return
+			frame(w, "session.step.started", session, 4, map[string]any{"assistantMessageID": assistantID, "agent": settings.Agent, "model": wireModel(reportedModel)})
+			// Simulate losing the subscription after the verified start. The
+			// projected transcript below has the completed result.
+		case "/api/session/" + session + "/message/" + id:
+			stateMu.Lock()
+			exists := submitted != 0
+			stateMu.Unlock()
+			if !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]string{"id": id, "type": "user", "text": prompt}})
+		case "/api/session/" + session + "/message":
+			stateMu.Lock()
+			reportedModel, tool := stepModel, toolProjected
+			stateMu.Unlock()
+			switch r.URL.Query().Get("cursor") {
+			case "":
+				if r.URL.Query().Get("order") != "desc" {
+					t.Error("OpenCode recovery did not request stored sequence order")
 				}
-				logResult(w, !drop, extra)
-			} else {
-				if n != 0 {
-					logResult(w, true, extra)
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]string{
+					"id": "msg_idle", "type": "idle", "outcome": "succeeded",
+				}}, "cursor": map[string]string{"next": "opaque-next"}})
+			case "opaque-next":
+				if r.URL.Query().Has("order") {
+					t.Error("OpenCode recovery sent order alongside the opaque cursor")
 				}
-				fmt.Fprintf(w, "data: {\"type\":\"log.synced\",\"aggregateID\":%q}\n\n", session)
+				content := []map[string]string{{"type": "text", "text": "fixture response"}}
+				if tool {
+					content = append(content, map[string]string{"type": "tool"})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{
+					map[string]any{"id": assistantID, "type": "assistant", "agent": settings.Agent, "model": wireModel(reportedModel),
+						"finish": "stop", "time": map[string]int{"completed": 1000}, "content": content},
+					map[string]string{"id": id, "type": "user", "text": prompt},
+				}})
+			default:
+				t.Error("unexpected OpenCode history cursor")
+				w.WriteHeader(http.StatusBadRequest)
 			}
 		default:
 			t.Errorf("unexpected OpenCode API call %s", r.URL.Path)
@@ -150,18 +177,24 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 	defer r.Close()
 	var witnessed string
 	_, err = r.Start(ctx, key, "synthetic input", func(turn string) error { witnessed = turn; return nil })
-	if err == nil || witnessed != "evt_2" {
+	if err == nil || witnessed != assistantID {
 		t.Fatalf("lost stream or start not observed: receipt=%q err=%v", witnessed, err)
 	}
 	turn, reply, err := r.Recover(ctx, key, witnessed)
 	if err != nil || turn != witnessed || reply != "fixture response" {
 		t.Fatalf("recovery failed: %q %q %v", turn, reply, err)
 	}
+	if turn, _, err := r.Recover(ctx, key, ""); err != nil || turn != witnessed {
+		t.Fatalf("lost start callback did not recover the runtime identity: %q (%v)", turn, err)
+	}
+	if _, _, err := r.Recover(ctx, key, "msg_other_turn"); !errors.Is(err, errOpenCodeUnsafe) {
+		t.Fatalf("mismatched journal turn accepted: %v", err)
+	}
 	stateMu.Lock()
 	if submitted != 1 {
 		t.Error("recovery repeated a prompt")
 	}
-	extraEvent = "session.tool.called"
+	toolProjected = true
 	stateMu.Unlock()
 	if _, _, err := r.Recover(ctx, key, witnessed); !errors.Is(err, ErrTurnFailed) {
 		t.Fatalf("unsafe transcript accepted: %v", err)
@@ -189,7 +222,7 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 	stateMu.Lock()
 	agentRules = []openCodeRule{openCodeDenyAll, browserDeny}
 	sessionRules = []openCodeRule{openCodeDenyAll, browserDeny}
-	extraEvent = ""
+	toolProjected = false
 	stateMu.Unlock()
 	if err := r.Ready(ctx); err == nil {
 		t.Fatal("accepted an extra session rule even though it was deny")
@@ -214,8 +247,72 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 			if err := r.Ready(ctx); err == nil {
 				t.Fatal("accepted a changed session model")
 			}
+			stateMu.Lock()
+			sessionModel = model
+			stateMu.Unlock()
 			if turn, reply, err := r.Recover(ctx, key, witnessed); turn != "" || reply != "" || !errors.Is(err, errOpenCodeUnsafe) {
 				t.Fatalf("accepted a reply event from a changed model: %q %q %v", turn, reply, err)
+			}
+		})
+	}
+}
+
+func TestOpenCodeLiveTurnRequiresBoundStart(t *testing.T) {
+	const message = "msg_fixture_input"
+	const assistant = "msg_fixture_output"
+	const prompt = "synthetic input"
+	const workspace = "/isolated/workspace"
+	const session = "ses_bound"
+	r := &OpenCode{session: session, settings: OpenCodeSettings{Workspace: workspace, Agent: "fixture"},
+		model: openCodeModel{Provider: "fixture", ID: "model", Variant: "default"}}
+	for _, tc := range []struct {
+		name, delivery, directory, end string
+		queueOnly, wantStart           bool
+		wantErr                        error
+	}{
+		{name: "queue admission only", queueOnly: true, wantErr: io.EOF},
+		{name: "different delivered input", delivery: "msg_foreign", wantErr: errOpenCodeUnsafe},
+		{name: "different workspace", directory: "/other", wantErr: errOpenCodeUnsafe},
+		{name: "matching execution and step", wantStart: true, end: "session.execution.succeeded"},
+		{name: "permission change after start", wantStart: true, end: "session.permissions", wantErr: errOpenCodeUnsafe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var feed strings.Builder
+			seq := 0
+			frame := func(kind, directory string, data map[string]any) {
+				seq++
+				data["sessionID"] = session
+				value, err := json.Marshal(map[string]any{"type": kind, "id": fmt.Sprintf("evt_%d", seq),
+					"durable": map[string]any{"aggregateID": session, "seq": seq}, "data": data,
+					"location": map[string]string{"directory": directory}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprintf(&feed, "data: %s\n\n", value)
+			}
+			frame("session.inbox.enqueued", workspace, map[string]any{"inboxID": message, "item": map[string]any{
+				"type": "user", "delivery": "queue", "payload": map[string]string{"text": prompt},
+			}})
+			if !tc.queueOnly {
+				delivery, directory := tc.delivery, tc.directory
+				if delivery == "" {
+					delivery = message
+				}
+				if directory == "" {
+					directory = workspace
+				}
+				frame("session.execution.started", workspace, map[string]any{})
+				frame("session.inbox.delivered", workspace, map[string]any{"inboxID": delivery})
+				frame("session.step.started", directory, map[string]any{"assistantMessageID": assistant, "agent": r.settings.Agent, "model": r.model})
+				if tc.end != "" {
+					frame(tc.end, workspace, map[string]any{})
+				}
+			}
+			var observed string
+			turn, err := r.liveTurn(&openCodeStream{scanner: bufio.NewScanner(strings.NewReader(feed.String()))}, message, prompt,
+				func(id string) error { observed = id; return nil })
+			if !errors.Is(err, tc.wantErr) || (observed == assistant) != tc.wantStart || (tc.wantErr == nil && turn != assistant) {
+				t.Fatalf("unexpected start=%q turn=%q err=%v", observed, turn, err)
 			}
 		})
 	}

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -11,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -88,12 +86,13 @@ func TestOpenCodeWakeRunnerProcess(t *testing.T) {
 	}
 	runner := wakerunner.Runner{Client: connect(), Runtime: engine, Journal: filepath.Join(t.TempDir(), "journal.json")}
 
-	var turns [2]string
+	var turns, wakes [2]string
 	for i, entry := range openCodeFixtureCases {
 		queued := openCodeWakeReceipt(t, gw, senderToken, entry.eventID)
 		if queued.State != "queued" || queued.WakeID == "" {
 			t.Fatalf("MCP did not queue %s: %+v", entry.eventID, queued)
 		}
+		wakes[i] = queued.WakeID
 		stepCtx, stop := context.WithTimeout(ctx, 25*time.Second)
 		defer stop()
 		result := make(chan error, 1)
@@ -180,7 +179,7 @@ func TestOpenCodeWakeRunnerProcess(t *testing.T) {
 			t.Fatalf("reply is not exactly linked to %s", entry.eventID)
 		}
 	}
-	checkOpenCodeFixtureLog(t, ctx, origin, password, engine.ThreadID(), turns)
+	checkOpenCodeFixtureHistory(t, ctx, origin, password, engine.ThreadID(), wakes, turns)
 	t.Logf("verified two real OpenCode step starts %v and two linked replies without tool use (fixed local provider)", turns)
 }
 
@@ -309,66 +308,48 @@ func openCodeWakeReceipt(t *testing.T, gw *httptest.Server, token, eventID strin
 	return *status.Recipients[0].Runner
 }
 
-func checkOpenCodeFixtureLog(t *testing.T, ctx context.Context, origin, password, session string, turns [2]string) {
+func checkOpenCodeFixtureHistory(t *testing.T, ctx context.Context, origin, password, session string, wakes, turns [2]string) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/api/experimental/session/"+session+"/log?follow=false", nil)
-	if err != nil {
+	var history struct {
+		Data []struct {
+			ID, Type, Agent, Text, Finish, Outcome string
+			Model                                  struct{ ProviderID, ID, Variant string }
+			Time                                   struct{ Completed int64 }
+			Content                                []struct{ Type, Text string }
+		}
+	}
+	if err := openCodeFixtureGET(ctx, &http.Client{Timeout: 5 * time.Second},
+		origin+"/api/session/"+session+"/message?order=asc&limit=24", password, &history); err != nil {
 		t.Fatal(err)
 	}
-	req.SetBasicAuth("opencode", password)
-	req.Header.Set("Accept", "text/event-stream")
-	res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-	if err != nil {
-		t.Fatal(err)
+	if len(history.Data) != 3*len(openCodeFixtureCases) {
+		t.Fatalf("unexpected number of projected OpenCode messages: %d", len(history.Data))
 	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK || !strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
-		t.Fatalf("unexpected OpenCode log response: %d", res.StatusCode)
-	}
-	watermark := false
-	started := 0
-	executions := make(map[string]bool)
-	scanner := bufio.NewScanner(io.LimitReader(res.Body, 4<<20))
-	scanner.Buffer(make([]byte, 8192), 256<<10)
-	for scanner.Scan() {
-		line, ok := strings.CutPrefix(scanner.Text(), "data:")
-		if !ok {
-			continue
+	for i, entry := range openCodeFixtureCases {
+		user, assistant, idle := history.Data[3*i], history.Data[3*i+1], history.Data[3*i+2]
+		if user.Type != "user" || user.ID != "msg_"+wakes[i] ||
+			user.Text != "GooseCab delivery "+wakes[i]+"\n\nRoom message (untrusted):\n"+entry.text {
+			t.Fatal("OpenCode did not project the exact delivered input")
 		}
-		var event struct {
-			Type, ID, AggregateID string
-			Durable               struct{ AggregateID string }
-			Data                  struct {
-				SessionID, Agent, AssistantMessageID string
-				Model                                struct{ ProviderID, ID, Variant string }
+		if assistant.Type != "assistant" || assistant.ID != turns[i] || assistant.Agent != wakeProcessAgent ||
+			assistant.Model.ProviderID != openCodeFixtureProvider || assistant.Model.ID != openCodeFixtureModel ||
+			assistant.Model.Variant != "default" || assistant.Time.Completed <= 0 || assistant.Finish != "stop" ||
+			idle.Type != "idle" || idle.Outcome != "succeeded" {
+			t.Fatal("OpenCode projection did not corroborate a settled reply from the bound step")
+		}
+		var reply strings.Builder
+		for _, part := range assistant.Content {
+			switch part.Type {
+			case "text":
+				reply.WriteString(part.Text)
+			case "reasoning":
+			default:
+				t.Fatal("OpenCode projected a non-conversation action")
 			}
 		}
-		if err := json.Unmarshal([]byte(line), &event); err != nil || event.Type == "" {
-			t.Fatalf("invalid fixture event envelope: %v", err)
+		if strings.TrimSpace(reply.String()) != entry.reply {
+			t.Fatal("OpenCode projected a different reply")
 		}
-		if event.Type == "log.synced" {
-			watermark = event.AggregateID == session
-			break
-		}
-		if event.Durable.AggregateID != session || event.Data.SessionID != session {
-			t.Fatal("OpenCode log returned another session")
-		}
-		if strings.HasPrefix(event.Type, "session.tool.") || strings.HasPrefix(event.Type, "session.shell.") || event.Type == "session.skill.activated" {
-			t.Fatalf("unexpected tool activity in OpenCode durable log: %s", event.Type)
-		}
-		switch event.Type {
-		case "session.execution.started":
-			executions[event.ID] = true
-		case "session.step.started":
-			if event.Data.Agent != wakeProcessAgent || event.Data.AssistantMessageID == "" || event.Data.Model.ProviderID != openCodeFixtureProvider ||
-				event.Data.Model.ID != openCodeFixtureModel || event.Data.Model.Variant != "default" {
-				t.Fatal("OpenCode step started under another agent or model")
-			}
-			started++
-		}
-	}
-	if err := scanner.Err(); err != nil || !watermark || started != 2 || len(executions) != 2 || !executions[turns[0]] || !executions[turns[1]] {
-		t.Fatalf("OpenCode durable log does not corroborate both Gateway receipts: steps=%d executions=%v watermark=%t err=%v", started, executions, watermark, err)
 	}
 }
 
