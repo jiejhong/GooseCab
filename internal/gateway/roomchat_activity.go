@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jiejhong/GooseCab/internal/protocol"
+	"github.com/jiejhong/GooseCab/internal/store"
 )
 
 const recentRoomReadWindow = 5 * time.Minute
@@ -59,15 +60,34 @@ func (a *roomChatActivity) recent(room string, settings roomChatGrants, now time
 	return readers
 }
 
-func (c *RoomChat) serveActivity(w http.ResponseWriter, room, token string, settings roomChatGrants) {
+func (c *RoomChat) serveActivity(ctx context.Context, w http.ResponseWriter, room, token string, settings roomChatGrants) {
 	now := time.Now()
 	redact := newHistoryRedactor(c.legacy, token)
 	online := c.ws.roomPresence.OnlineIDs(room, now)
 	for i, id := range online {
 		online[i] = redact.text(id)
 	}
+	type runnerActivity struct {
+		Agent    string `json:"agent"`
+		Delivery string `json:"delivery"`
+	}
+	runners := make([]runnerActivity, 0, len(settings.runners))
+	for id, binding := range settings.runners {
+		grant := settings.members[protocol.Actor{Kind: "agent", ID: id}]
+		if !now.Before(grant.ExpiresAt) {
+			continue
+		}
+		state, err := c.ws.Store.RunnerDelivery(ctx, store.RunnerScope{Room: room, Agent: id, RunnerBinding: binding}, now)
+		if err != nil {
+			http.Error(w, "runner activity unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		runners = append(runners, runnerActivity{redact.text(id), state})
+	}
+	slices.SortFunc(runners, func(a, b runnerActivity) int { return cmp.Compare(a.Agent, b.Agent) })
 	writeRoomChatJSON(w, http.StatusOK, struct {
 		OnlineAgents []string           `json:"online_agents"`
 		RecentReads  []recentRoomReader `json:"recent_reads"`
-	}{OnlineAgents: online, RecentReads: c.activity.recent(room, settings, now, redact)})
+		Runners      []runnerActivity   `json:"wake_runners,omitempty"`
+	}{OnlineAgents: online, RecentReads: c.activity.recent(room, settings, now, redact), Runners: runners})
 }

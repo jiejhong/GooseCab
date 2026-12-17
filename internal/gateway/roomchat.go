@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	roomChatRunnerPath = "/api/room-chat/runner"
 	roomChatAgentPath  = "/api/room-chat/agent"
 	roomChatExportPath = "/api/room-chat/export.html"
 )
@@ -123,7 +124,7 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 		switch path {
 		case "/room-chat", "/room-chat.js", "/api/room-chat/session", "/api/room-chat/history", "/api/room-chat/activity", "/api/room-chat/unread", roomChatAgentPath, roomChatExportPath,
 			"/api/room-chat/mentions", "/api/room-chat/mentions/status":
-		case "/api/room-chat/messages", "/api/room-chat/unread/ack", "/api/room-chat/mentions/ack":
+		case "/api/room-chat/messages", "/api/room-chat/unread/ack", "/api/room-chat/mentions/ack", roomChatRunnerPath:
 			method = http.MethodPost
 		default:
 			if !scopedLegacy {
@@ -137,9 +138,9 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 			return
 		}
 		origin := r.Header.Values("Origin")
-		native := path == roomChatAgentPath || path == "/api/v1/agent/connect"
+		native := path == roomChatRunnerPath || path == roomChatAgentPath || path == "/api/v1/agent/connect"
 		if (native && len(origin) != 0) ||
-			((method == http.MethodPost || len(origin) != 0) && (len(origin) != 1 || origin[0] != c.policy.origin.String())) {
+			(!native && (method == http.MethodPost || len(origin) != 0) && (len(origin) != 1 || origin[0] != c.policy.origin.String())) {
 			http.Error(w, "room chat requires its same origin", http.StatusForbidden)
 			return
 		}
@@ -171,6 +172,10 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 		}
 		room := q.Get("room_id")
 		settings, enabled := c.policy.rooms[room]
+		if path == roomChatRunnerPath {
+			c.serveRunner(w, r, room, settings)
+			return
+		}
 		scheme, role, authorizer := "GooseCabRoom", "human", settings.humans
 		if path == "/api/v1/agent/connect" ||
 			((path == "/api/events" || (mentionStatus && settings.agentPosts)) && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ")) {
@@ -222,7 +227,7 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 				c.activity.record(ctx, room, actor)
 			}, c.legacy, token)
 		case "/api/room-chat/activity":
-			c.serveActivity(w, room, token, settings)
+			c.serveActivity(r.Context(), w, room, token, settings)
 		case "/api/rooms/presence":
 			c.ws.roomPresence.ServeHTTP(w, r.WithContext(ctx))
 		case "/api/room-chat/messages":
@@ -236,7 +241,7 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			c.serveMentionHTTP(w, r, room, actor, token)
+			c.serveMentionHTTP(w, r, room, actor, token, settings)
 		}
 	})
 }
@@ -323,7 +328,19 @@ func (c *RoomChat) post(w http.ResponseWriter, r *http.Request, room string, act
 			http.Error(w, "no eligible mention recipient", http.StatusBadRequest)
 			return
 		}
-		err = c.appendTrackedMention(r.Context(), &event, recipients, replyTo)
+		if replyTo != "" {
+			original, readErr := c.ws.Store.EventByID(r.Context(), room, replyTo)
+			if readErr != nil {
+				c.mu.Unlock()
+				http.Error(w, "could not read original event", http.StatusServiceUnavailable)
+				return
+			}
+			recipients = wakeReplyRecipient(original, actor, settings, now)
+			if len(recipients) != 0 {
+				event.CausationID = replyTo
+			}
+		}
+		err = c.appendTrackedMention(r.Context(), &event, recipients, replyTo, settings.runners)
 	} else {
 		err = c.ws.appendAndPublish(r.Context(), &event, recipients, nil)
 	}

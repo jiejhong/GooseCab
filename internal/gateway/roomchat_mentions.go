@@ -12,14 +12,15 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jiejhong/GooseCab/internal/protocol"
+	"github.com/jiejhong/GooseCab/internal/store"
 )
 
 const mentionProofLifetime = 90 * time.Second
 
-func (c *RoomChat) appendTrackedMention(ctx context.Context, event *protocol.Event, recipients []protocol.Actor, replyTo string) error {
+func (c *RoomChat) appendTrackedMention(ctx context.Context, event *protocol.Event, recipients []protocol.Actor, replyTo string, runners ...map[string]protocol.RunnerBinding) error {
 	c.ws.eventMu.Lock()
 	defer c.ws.eventMu.Unlock()
-	if err := c.ws.Store.AppendTrackedRoomChat(ctx, event, recipients, replyTo); err != nil {
+	if err := c.ws.Store.AppendTrackedRoomChat(ctx, event, recipients, replyTo, runners...); err != nil {
 		return err
 	}
 	c.ws.Bus.Publish(*event)
@@ -44,7 +45,7 @@ func (c *RoomChat) validMentionProof(proof, room string, actor protocol.Actor, i
 	return expiry > now.Unix() && hmac.Equal(raw, c.mentionProof(room, actor, id, expiry))
 }
 
-func (c *RoomChat) serveMentionHTTP(w http.ResponseWriter, r *http.Request, room string, actor protocol.Actor, token string) {
+func (c *RoomChat) serveMentionHTTP(w http.ResponseWriter, r *http.Request, room string, actor protocol.Actor, token string, settings roomChatGrants) {
 	redact := newHistoryRedactor(c.legacy, token)
 	switch r.URL.Path {
 	case "/api/room-chat/mentions":
@@ -81,7 +82,22 @@ func (c *RoomChat) serveMentionHTTP(w http.ResponseWriter, r *http.Request, room
 			return
 		}
 		for i := range statuses {
-			statuses[i].Recipient.ID = redact.text(statuses[i].Recipient.ID)
+			target := statuses[i].Recipient
+			if target.Kind == "agent" {
+				grant, active := settings.members[target]
+				binding := settings.runners[target.ID]
+				if !active || !time.Now().Before(grant.ExpiresAt) {
+					binding = protocol.RunnerBinding{}
+				}
+				value, err := c.ws.Store.WakeReceipt(r.Context(), store.RunnerScope{Room: room, Agent: target.ID, RunnerBinding: binding}, id, time.Now())
+				if err != nil {
+					http.Error(w, "could not read wake receipt", http.StatusServiceUnavailable)
+					return
+				}
+				value.TurnID = redact.text(value.TurnID)
+				statuses[i].Runner = &value
+			}
+			statuses[i].Recipient.ID = redact.text(target.ID)
 		}
 		writeRoomChatJSON(w, http.StatusOK, map[string]any{"recipients": statuses})
 	case "/api/room-chat/mentions/ack":
