@@ -62,11 +62,28 @@ func TestCodexWakeRunnerProcess(t *testing.T) {
 			t.Fatalf("bound Codex thread could not recover the original turn for %s (%v)", entry.eventID, err)
 		}
 	}
+	// Discard the process, not just the Gateway connection. A resumed runner
+	// must be able to confirm an already-completed delivery without asking
+	// the provider again or opening a different Codex thread.
+	engine.Close()
+	resumeCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+	resumed, err := wakerunner.StartCodex(resumeCtx, ctx, workspace, thread)
+	stop()
+	if err != nil {
+		t.Fatalf("reopen the isolated app-server with the bound thread: %v", err)
+	}
+	defer resumed.Close()
+	for i, entry := range codexWakeCases {
+		turn, reply, err := resumed.Recover(ctx, wakes[i], turns[i])
+		if err != nil || turn != turns[i] || reply != entry.reply || resumed.ThreadID() != thread {
+			t.Fatalf("restarted Codex could not recover the original turn for %s (%v)", entry.eventID, err)
+		}
+	}
 	if provider.accepted.Load() != 2 || provider.rejected.Load() != 0 {
 		t.Fatalf("recovering the original turns must keep exactly two provider requests (accepted=%d rejected=%d)",
 			provider.accepted.Load(), provider.rejected.Load())
 	}
-	t.Log("verified two real Codex turns in one thread, two local Responses requests, and one tool-free reply per original")
+	t.Log("verified two native Codex turns and one tool-free reply per original; both turns recovered after app-server restart without resubmission")
 }
 
 func prepareCodexWakeProcess(t *testing.T, ctx context.Context, binary, provider string) string {

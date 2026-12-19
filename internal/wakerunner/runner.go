@@ -109,13 +109,20 @@ type Runner struct {
 	Journal string
 }
 
+// Register verifies the bound runtime before acquiring or renewing the
+// Gateway's registration lease. It never claims a job or starts a model turn.
+// An acknowledged lease is temporary; continuing to poll with Step renews it.
+func (r *Runner) Register(ctx context.Context) error {
+	if err := r.Runtime.Ready(ctx); err != nil {
+		return err
+	}
+	return r.Client.send(ctx, "register", nil, "", "", nil)
+}
+
 // Step claims at most one notice. Call it serially with a private, exclusively
 // locked journal and a runtime bound to the same room/identity.
 func (r *Runner) Step(ctx context.Context) (bool, error) {
-	if err := r.Runtime.Ready(ctx); err != nil {
-		return false, err
-	}
-	if err := r.Client.send(ctx, "register", nil, "", "", nil); err != nil {
+	if err := r.Register(ctx); err != nil {
 		return false, err
 	}
 	var job protocol.RunnerJob

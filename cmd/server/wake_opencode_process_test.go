@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jiejhong/GooseCab/internal/protocol"
 	"github.com/jiejhong/GooseCab/internal/wakerunner"
 )
 
@@ -45,18 +46,88 @@ func TestOpenCodeWakeRunnerProcess(t *testing.T) {
 	fixture := httptest.NewServer(provider)
 	defer fixture.Close()
 	origin, password, workspace := startOpenCodeWakeFixture(t, ctx, binary, fixture.URL)
-	engine, err := wakerunner.StartOpenCode(ctx, wakerunner.OpenCodeSettings{
+	settings := wakerunner.OpenCodeSettings{
 		Origin: origin, Password: password, Workspace: workspace, Agent: wakeProcessAgent,
 		Provider: openCodeFixtureProvider, Model: openCodeFixtureModel,
-	}, "")
+	}
+	engine, err := wakerunner.StartOpenCode(ctx, settings, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer engine.Close()
 
+	checkOpenCodeRegistration(t, ctx, settings, engine)
+	if calls := provider.success.Load() + provider.rejected.Load(); calls != 0 {
+		t.Fatalf("OpenCode registration must not call the provider; got %d requests", calls)
+	}
+
 	wakes, turns := exerciseWakeProcess(t, ctx, wakeProcessRoom, openCodeFixtureCases, engine, provider.requests, &provider.success, &provider.rejected)
 	checkOpenCodeFixtureHistory(t, ctx, origin, password, engine.ThreadID(), wakes, turns)
 	t.Logf("verified two real OpenCode step starts %v and two linked replies without tool use (fixed local provider)", turns)
+}
+
+// Use a different isolated Gateway room from the delivery exercise. Queue
+// work before registration to ensure readiness does not imply a claim.
+func checkOpenCodeRegistration(t *testing.T, ctx context.Context, settings wakerunner.OpenCodeSettings, engine *wakerunner.OpenCode) {
+	t.Helper()
+	const room = "opencode-registration-fixture"
+	const owner = "opencode-registration-runner"
+	gw, db, sender, token, binding := wakeProcessGateway(t, room)
+	sendFixtureMentions(t, ctx, gw, room, sender, openCodeFixtureCases)
+	expectQueued := func(delivery string) {
+		t.Helper()
+		for _, entry := range openCodeFixtureCases {
+			status := wakeProcessReceipt(t, gw, room, sender, entry.eventID)
+			if status.State != "queued" || status.Delivery != delivery || status.WakeID == "" ||
+				status.Attempt != 0 || status.TurnID != "" || status.ReplyID != "" {
+				t.Fatalf("registration changed queued work: %+v", status)
+			}
+		}
+	}
+	expectQueued("offline")
+	newClient := func(grant protocol.RunnerBinding) *wakerunner.Client {
+		t.Helper()
+		client, err := wakerunner.NewClient(gw.Client(), gw.URL, room, "target", token, owner, grant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
+	wrong := binding
+	wrong.Target += "-incorrect"
+	runner := wakerunner.Runner{Client: newClient(wrong), Runtime: engine, Journal: filepath.Join(t.TempDir(), "delivery.json")}
+	if err := runner.Register(ctx); !errors.Is(err, wakerunner.ErrDenied) {
+		t.Fatalf("Gateway unexpectedly accepted incorrect target: %v", err)
+	}
+	expectQueued("offline")
+	runner.Client = newClient(binding)
+	if err := runner.Register(ctx); err != nil {
+		t.Fatalf("register OpenCode runner: %v", err)
+	}
+	expectQueued("ready")
+	// A runner process restart attaches to the same session and registers
+	// using the same durable owner, without opening a new conversation.
+	resumed, err := wakerunner.StartOpenCode(ctx, settings, engine.ThreadID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close()
+	if resumed.ThreadID() != engine.ThreadID() {
+		t.Fatal("restart did not bind the original OpenCode session")
+	}
+	runner.Client, runner.Runtime = newClient(binding), resumed
+	if err := runner.Register(ctx); err != nil {
+		t.Fatalf("re-register resumed OpenCode runner: %v", err)
+	}
+	expectQueued("ready")
+	if _, err := os.Stat(runner.Journal); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("registration touched the delivery journal: %v", err)
+	}
+	events, err := db.EventsAfter(ctx, room, 0)
+	if err != nil || len(events) != len(openCodeFixtureCases) {
+		t.Fatalf("registration created room events: %d (%v)", len(events), err)
+	}
+	t.Log("confirmed Gateway registration, wrong-target denial, and same-session re-registration without claiming or starting either queued message")
 }
 
 // Keep the actual Chat MCP and Gateway half of the launcher's harness in CI,
