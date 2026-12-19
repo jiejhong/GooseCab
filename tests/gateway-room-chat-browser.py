@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import socket
 import sqlite3
@@ -14,6 +15,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.request import Request, urlopen
+from urllib.parse import urlsplit, parse_qs
 from urllib.error import HTTPError
 
 from playwright.sync_api import expect, sync_playwright
@@ -101,13 +103,26 @@ with tempfile.TemporaryDirectory(prefix="goosecab-gateway-browser-") as tmp:
                 for i, label, writable, broadcast in [(1, "fixture writer", True, True), (2, "fixture reader", False, False)]
             ]
         }]}
+        policy["rooms"].append({
+            "id": "invite-room", "track_mention_receipts": True, "agents": [],
+            "humans": [
+                {"id": "invite owner", "write": True, "invite_owner": True,
+                 "token_sha256": hashlib.sha256(token(4).encode()).hexdigest(),
+                 "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()},
+                {"id": "invite writer", "write": True,
+                 "token_sha256": hashlib.sha256(token(5).encode()).hexdigest(),
+                 "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=3)).isoformat()},
+            ],
+        })
         policy_file.write_text(json.dumps(policy))
         policy_file.chmod(0o600)
         process = start(sys.argv[1], backend, addr, db_file, policy_file)
         try:
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(executable_path="/usr/bin/chromium", headless=True,
-                                                      args=["--no-sandbox", "--disable-background-networking"])
+                installed_chromium = shutil.which("chromium") or playwright.chromium.executable_path
+                browser = playwright.chromium.launch(executable_path=installed_chromium, headless=True,
+                                                      chromium_sandbox=sys.platform == "darwin",
+                                                      args=["--disable-background-networking"])
                 try:
                     context = browser.new_context(ignore_https_errors=True, accept_downloads=True)
                     context.route("**/*", lambda route: route.continue_() if
@@ -155,10 +170,55 @@ with tempfile.TemporaryDirectory(prefix="goosecab-gateway-browser-") as tmp:
                     expect(page.locator("#unread-count")).to_have_text("1")
                     page.get_by_role("button", name="标记本页已读").click()
                     expect(page.locator("#unread-count")).to_have_text("0")
+                    page.get_by_role("button", name="退出房间").click()
+                    sign_in(5, "invite-room")
+                    expect(page.locator("#invite-controls")).to_be_hidden()
+                    page.get_by_role("button", name="退出房间").click()
+                    sign_in(4, "invite-room")
+                    expect(page.locator("#invite-controls")).to_be_visible()
+                    page.get_by_role("button", name="生成一次性邀请链接").click()
+                    expect(page.locator("#invite-link")).not_to_have_value("")
+                    invited_url = page.locator("#invite-link").input_value()
+                    assert urlsplit(invited_url).query == ""
+                    preview = context.new_page()
+                    preview.goto(invited_url)
+                    expect(preview.locator("#invite-preview")).to_contain_text("invite-room")
+                    preview.reload()
+                    expect(preview.locator("#invite-preview")).to_contain_text("invite-room")
+                    expect(page.locator("#invite-list")).to_contain_text("待申领")
+                    invite = parse_qs(urlsplit(invited_url).fragment)["invite"][0]
+                    candidate = token(6)
+                    binding = {"worker": "browser-worker", "target": "browser-target"}
+                    nominated = {
+                        "action": "claim", "invite": invite, "agent": "browser-agent",
+                        "runtime": "codex", "session": "browser-codex-session",
+                        "binding": binding, "token_sha256": hashlib.sha256(candidate.encode()).hexdigest(),
+                    }
+                    assert preview.evaluate("""async (body) => (await fetch(
+                        "/api/room-chat/invites/claim?room_id=invite-room",
+                        {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}
+                    )).status""", nominated) == 200
+                    expect(page.locator("#invite-list")).to_contain_text("待房主批准", timeout=10000)
+                    expect(page.locator("#invite-list")).to_contain_text("browser-codex-session")
+                    page.get_by_role("button", name="批准", exact=True).click()
+                    expect(page.locator("#invite-list")).to_contain_text("待 runner 就绪")
+                    runner = Request(origin + "/api/room-chat/runner?room_id=invite-room",
+                        data=json.dumps({"action": "register", "agent": "browser-agent", "owner": "browser-runner",
+                                         "binding": binding, "session": "browser-codex-session"}).encode(),
+                        headers={"Authorization": "GooseCabWake " + candidate, "Content-Type": "application/json"})
+                    with urlopen(runner, context=crypto, timeout=5) as response:
+                        assert response.status == 204
+                    expect(page.locator("#invite-list")).to_contain_text("可投递", timeout=10000)
+                    expect(page.locator("#invite-list")).not_to_contain_text("已有真实回复")
+                    page.get_by_role("button", name="撤销", exact=True).click()
+                    expect(page.locator("#invite-list")).to_contain_text("已撤销")
                     assert not context.cookies()
                     assert page.evaluate("localStorage.length + sessionStorage.length") == 0
                 finally:
                     browser.close()
+            if "--browser-only" in sys.argv[5:]:
+                print("PASS: protected HTTPS browser, owner creates/approves/revokes invite, preview is non-consuming, runner ready is distinct from an actual reply")
+                raise SystemExit(0)
             initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
             read = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
                 "name": "room_read", "arguments": {"after_seq": 22, "limit": 1}}}
@@ -235,4 +295,4 @@ with tempfile.TemporaryDirectory(prefix="goosecab-gateway-browser-") as tmp:
         finally:
             stop(process)
 
-print("PASS: HTTPS browser paging, plain-text posting and export, room isolation, baseline Agent WS replay and publish, real Chat MCP receipt, and protected read-only restart")
+print("PASS: HTTPS browser paging, plain-text posting and export, room isolation, baseline Agent WS replay and publish, real Chat MCP receipt, protected read-only restart, and owner-approved Agent invitation")

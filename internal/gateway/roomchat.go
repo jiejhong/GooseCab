@@ -25,7 +25,7 @@ const (
 	roomChatExportPath = "/api/room-chat/export.html"
 )
 
-//go:embed web/room-chat.html web/room-chat.js
+//go:embed web/room-chat.html web/room-chat.js web/invite-agent.html web/invite-agent.js
 var roomChatAssets embed.FS
 
 type RoomChat struct {
@@ -36,6 +36,7 @@ type RoomChat struct {
 	writes     map[roomChatWriter]time.Time
 	activity   roomChatActivity
 	mentionKey [32]byte
+	inviteMu   sync.RWMutex
 }
 
 type roomChatWriter struct {
@@ -58,9 +59,10 @@ func NewRoomChat(ctx context.Context, ws *WS, config RoomChatConfig, legacy stri
 	}
 	chat := &RoomChat{ws: ws, policy: policy, legacy: legacy, writes: make(map[roomChatWriter]time.Time)}
 	rooms := make([]string, 0, len(policy.rooms))
-	var tracksMentions bool
+	var tracksMentions, invites bool
 	for room, grants := range policy.rooms {
 		tracksMentions = tracksMentions || grants.trackMentions
+		invites = invites || grants.invites
 		if !grants.legacyAudience {
 			rooms = append(rooms, room)
 		}
@@ -71,6 +73,11 @@ func NewRoomChat(ctx context.Context, ws *WS, config RoomChatConfig, legacy stri
 		}
 		if err := ws.Store.EnableTrackedMentions(ctx); err != nil {
 			return nil, errors.New("could not initialize private room mention state")
+		}
+	}
+	if invites {
+		if err := ws.Store.EnableRoomInvites(ctx); err != nil {
+			return nil, errors.New("could not initialize room invitations")
 		}
 	}
 	slices.Sort(rooms)
@@ -108,7 +115,7 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 				scopedLegacy = scopedLegacy || c.ProtectedRoom(room)
 			}
 		}
-		if !scopedLegacy && path != "/room-chat" && path != "/room-chat.js" && !strings.HasPrefix(path, "/api/room-chat/") {
+		if !scopedLegacy && path != "/room-chat" && path != "/room-chat.js" && path != "/room-chat/invite" && path != "/room-chat/invite.js" && !strings.HasPrefix(path, "/api/room-chat/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -123,8 +130,8 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 		method := http.MethodGet
 		switch path {
 		case "/room-chat", "/room-chat.js", "/api/room-chat/session", "/api/room-chat/history", "/api/room-chat/activity", "/api/room-chat/unread", roomChatAgentPath, roomChatExportPath,
-			"/api/room-chat/mentions", "/api/room-chat/mentions/status":
-		case "/api/room-chat/messages", "/api/room-chat/unread/ack", "/api/room-chat/mentions/ack", roomChatRunnerPath:
+			"/api/room-chat/mentions", "/api/room-chat/mentions/status", "/room-chat/invite", "/room-chat/invite.js", "/api/room-chat/invites":
+		case "/api/room-chat/messages", "/api/room-chat/unread/ack", "/api/room-chat/mentions/ack", roomChatRunnerPath, "/api/room-chat/invites/manage", "/api/room-chat/invites/claim":
 			method = http.MethodPost
 		default:
 			if !scopedLegacy {
@@ -138,16 +145,23 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 			return
 		}
 		origin := r.Header.Values("Origin")
+		claim := path == "/api/room-chat/invites/claim"
 		native := path == roomChatRunnerPath || path == roomChatAgentPath || path == "/api/v1/agent/connect"
 		if (native && len(origin) != 0) ||
-			(!native && (method == http.MethodPost || len(origin) != 0) && (len(origin) != 1 || origin[0] != c.policy.origin.String())) {
+			(!native && (method == http.MethodPost && !claim || len(origin) != 0) && (len(origin) != 1 || origin[0] != c.policy.origin.String())) {
 			http.Error(w, "room chat requires its same origin", http.StatusForbidden)
 			return
 		}
-		if path == "/room-chat" || path == "/room-chat.js" {
+		if path == "/room-chat" || path == "/room-chat.js" || path == "/room-chat/invite" || path == "/room-chat/invite.js" {
 			name, typ := "room-chat.html", "text/html; charset=utf-8"
 			if path == "/room-chat.js" {
 				name, typ = "room-chat.js", "text/javascript; charset=utf-8"
+			}
+			if path == "/room-chat/invite" {
+				name = "invite-agent.html"
+			}
+			if path == "/room-chat/invite.js" {
+				name, typ = "invite-agent.js", "text/javascript; charset=utf-8"
 			}
 			if r.URL.RawQuery != "" {
 				http.NotFound(w, r)
@@ -172,7 +186,24 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 		}
 		room := q.Get("room_id")
 		settings, enabled := c.policy.rooms[room]
+		if path == "/api/room-chat/invites/claim" {
+			if !settings.invites {
+				http.NotFound(w, r)
+				return
+			}
+			c.serveInviteClaim(w, r, room, settings)
+			return
+		}
 		if path == roomChatRunnerPath {
+			if settings.invites {
+				c.inviteMu.RLock()
+				defer c.inviteMu.RUnlock()
+				var ok bool
+				settings, ok = c.invitedGrants(w, r, room, settings)
+				if !ok {
+					return
+				}
+			}
 			c.serveRunner(w, r, room, settings)
 			return
 		}
@@ -197,13 +228,32 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 			return
 		}
 		member := settings.members[actor]
+		if settings.invites && (path == "/api/room-chat/messages" || path == "/api/room-chat/activity" || mentionStatus) {
+			c.inviteMu.RLock()
+			defer c.inviteMu.RUnlock()
+			var ok bool
+			settings, ok = c.invitedGrants(w, r, room, settings)
+			if !ok {
+				return
+			}
+		}
 		if stream {
 			access := roomWebSocketAccess{agentID: actor.ID, write: role == "agent" && member.Write && !settings.readOnly,
 				redact: newHistoryRedactor(c.legacy, token)}
 			if access.write && settings.agentPosts {
 				access.postChat = func(ctx context.Context, event *protocol.Event, text string) (bool, error) {
 					event.RoomID, event.Actor = room, actor
-					return c.postAgentRoomChat(ctx, event, text, settings, access.redact)
+					current := settings
+					if current.invites {
+						c.inviteMu.RLock()
+						defer c.inviteMu.RUnlock()
+						var err error
+						current, err = c.loadInvitedGrants(ctx, room, current, time.Now())
+						if err != nil {
+							return false, err
+						}
+					}
+					return c.postAgentRoomChat(ctx, event, text, current, access.redact)
 				}
 			}
 			c.ws.serveRoomSocket(w, r.WithContext(ctx), &access)
@@ -221,11 +271,17 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 			redact := newHistoryRedactor(c.legacy, token)
 			writeRoomChatJSON(w, http.StatusOK, map[string]any{"actor": protocol.Actor{Kind: "human", ID: redact.text(actor.ID)},
 				"display_name": redact.text(member.DisplayName), "write": member.Write && !settings.readOnly, "broadcast": member.Broadcast && !settings.readOnly, "ack": !settings.readOnly, "legacy_audience": settings.legacyAudience,
-				"track_mentions": settings.trackMentions})
+				"track_mentions": settings.trackMentions, "invite_owner": member.InviteOwner})
 		case "/api/room-chat/history", roomChatExportPath, "/api/events", "/api/events/export.html":
 			(&HistoryAPI{Store: c.ws.Store}).serve(w, r, func() {
 				c.activity.record(ctx, room, actor)
 			}, c.legacy, token)
+		case "/api/room-chat/invites", "/api/room-chat/invites/manage":
+			if !member.InviteOwner {
+				http.Error(w, "room invitation management denied", http.StatusForbidden)
+				return
+			}
+			c.serveInviteOwner(w, r, room, member.ExpiresAt)
 		case "/api/room-chat/activity":
 			c.serveActivity(r.Context(), w, room, token, settings)
 		case "/api/rooms/presence":

@@ -50,6 +50,7 @@ type RoomChatMember struct {
 	TokenSHA256 string          `json:"token_sha256"`
 	ExpiresAt   time.Time       `json:"expires_at"`
 	Write       bool            `json:"write"`
+	InviteOwner bool            `json:"invite_owner,omitempty"`
 	Broadcast   bool            `json:"broadcast"`
 }
 
@@ -57,17 +58,20 @@ type roomChatPolicy struct {
 	origin             *url.URL
 	trustLoopbackProxy bool
 	rooms              map[string]roomChatGrants
+	reservedDigests    map[string]bool
 }
 
 type roomChatGrants struct {
-	humans, agents *humanauth.Authorizer
-	readOnly       bool
-	legacyAudience bool
-	trackMentions  bool
-	agentPosts     bool
-	members        map[protocol.Actor]RoomChatMember
-	runners        map[string]protocol.RunnerBinding
-	runnerTokens   map[string][32]byte
+	humans, agents  *humanauth.Authorizer
+	readOnly        bool
+	legacyAudience  bool
+	trackMentions   bool
+	agentPosts      bool
+	invites         bool
+	members         map[protocol.Actor]RoomChatMember
+	runners         map[string]protocol.RunnerBinding
+	runnerTokens    map[string][32]byte
+	invitedSessions map[string]string
 }
 
 func ReadRoomChatConfig(filename string) (RoomChatConfig, error) {
@@ -106,6 +110,7 @@ func newRoomChatPolicy(config RoomChatConfig, legacy string) (*roomChatPolicy, e
 	}
 	policy := &roomChatPolicy{origin: origin, trustLoopbackProxy: config.TrustLoopbackProxy, rooms: make(map[string]roomChatGrants)}
 	digests := make(map[string]bool)
+	policy.reservedDigests = digests
 	reserved := humanauth.ReservedDigests{Shared: sha256.Sum256([]byte(legacy))}
 	for i, room := range config.Rooms {
 		if _, exists := policy.rooms[room.ID]; exists || (legacy != "" && strings.Contains(room.ID, legacy)) || len(room.Humans) == 0 || len(room.Humans)+len(room.Agents) > 64 ||
@@ -133,6 +138,12 @@ func newRoomChatPolicy(config RoomChatConfig, legacy string) (*roomChatPolicy, e
 					(member.Broadcast && (!member.Write || (group.kind == "agent" && !room.AgentMentionPosts) || room.LegacyReadersMayReadNewMessages)) {
 					return nil, fmt.Errorf("invalid room chat member at room %d entry %d", i+1, j+1)
 				}
+				if member.InviteOwner {
+					if group.kind != "human" || !member.Write || room.ReadOnly || !room.TrackMentionReceipts {
+						return nil, fmt.Errorf("invalid invite owner at room %d entry %d", i+1, j+1)
+					}
+					grants.invites = true
+				}
 				digests[digest] = true
 				if run := member.Runner; run != nil {
 					key := strings.ToLower(run.TokenSHA256)
@@ -152,7 +163,7 @@ func newRoomChatPolicy(config RoomChatConfig, legacy string) (*roomChatPolicy, e
 					Rooms: map[string]humanauth.RoomGrants{room.ID: {Read: true, Write: member.Write}},
 				})
 				grants.members[actor] = RoomChatMember{ID: member.ID, DisplayName: name, ExpiresAt: member.ExpiresAt,
-					Write: member.Write, Broadcast: member.Broadcast}
+					Write: member.Write, Broadcast: member.Broadcast, InviteOwner: member.InviteOwner}
 			}
 			*group.target, err = humanauth.New(auth, reserved)
 			if err != nil {

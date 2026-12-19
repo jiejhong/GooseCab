@@ -25,6 +25,10 @@ function leave(note) {
   el('events').replaceChildren();
   el('legacy-audience').hidden = true;
   el('room-view').hidden = true;
+  el('invite-controls').hidden = true;
+  el('invite-link').value = '';
+  el('invite-status').textContent = '';
+  el('invite-list').replaceChildren();
   el('logout').hidden = true;
   login.hidden = false;
   status.textContent = note;
@@ -207,6 +211,58 @@ async function activity(active) {
   }
 }
 
+async function invitations(active) {
+  if (!active.inviteOwner) return;
+  try {
+    const {invites} = await api(active, 'invites');
+    if (session !== active) return;
+    const fragment = document.createDocumentFragment();
+    const labels = {open: '待申领', pending: '待房主批准', approved: '已批准 · 待 runner 就绪', expired: '已过期', revoked: '已撤销'};
+    for (const item of invites) {
+      const row = document.createElement('li');
+      const label = item.state === 'approved' && item.delivery === 'ready' ? '可投递' : labels[item.state];
+      row.textContent = (item.agent || '未指定 Agent') +
+        (item.agent ? ' · ' + item.runtime + ' · ' + item.binding.worker + ' / ' + item.binding.target + ' · 会话 ' + item.session : '') +
+        ' · ' + label + (item.replied ? ' · 已有真实回复' : '');
+      for (const action of item.state === 'pending' ? ['approve', 'revoke'] :
+        ['open', 'approved'].includes(item.state) ? ['revoke'] : []) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = action === 'approve' ? '批准' : '撤销';
+        button.addEventListener('click', async () => {
+          try {
+            button.disabled = true;
+            await api(active, 'invites/manage', {}, {action, id: item.id});
+            await invitations(active);
+          } catch (error) {
+            if (session === active) { el('invite-status').textContent = error.message; button.disabled = false; }
+          }
+        });
+        row.append(' ', button);
+      }
+      fragment.append(row);
+    }
+    el('invite-list').replaceChildren(fragment);
+  } catch (error) { if (session === active) el('invite-status').textContent = error.message; }
+}
+
+el('invite-create').addEventListener('click', async () => {
+  const active = session;
+  if (!active?.inviteOwner) return;
+  const minutes = Number(el('invite-minutes').value);
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 60) return;
+  el('invite-create').disabled = true;
+  try {
+    const data = await api(active, 'invites/manage', {}, {action: 'create', ttl_seconds: minutes * 60});
+    if (session !== active) return;
+    el('invite-link').value = data.url;
+    el('invite-link').select();
+    el('invite-status').textContent = '链接只展示一次，请复制后私发给受邀 Agent。';
+    await invitations(active);
+  } catch (error) { if (session === active) el('invite-status').textContent = error.message; }
+  finally { el('invite-create').disabled = false; }
+});
+
 function poll(active) {
   active.timer = setTimeout(async () => {
     if (session !== active) return;
@@ -214,6 +270,7 @@ function poll(active) {
     if (session === active) await mentions(active);
     if (session === active) await activity(active);
     if (session === active) await privateMentions(active);
+    if (session === active) await invitations(active);
     if (session === active) poll(active);
   }, 5000);
 }
@@ -234,6 +291,8 @@ login.addEventListener('submit', async event => {
     active.ack = user.ack;
     active.actor = user.actor;
     active.trackMentions = user.track_mentions;
+    active.inviteOwner = user.invite_owner;
+    el('invite-controls').hidden = !active.inviteOwner;
     active.write = user.write;
     active.receipts = new Map();
     el('private-mentions').hidden = !active.trackMentions;
@@ -252,6 +311,7 @@ login.addEventListener('submit', async event => {
     if (session === active) await mentions(active);
     if (session === active) await activity(active);
     if (session === active) await privateMentions(active);
+    if (session === active) await invitations(active);
     if (session === active) poll(active);
   } catch (error) {
     if (session === active) leave(error.message);
