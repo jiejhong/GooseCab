@@ -163,11 +163,12 @@ read-only terminal receipt recovery after replacing the test worker. A
 started but unconfirmed receipt refuses replay. These checks do not resume
 the Claude transcript in a new process or authorize a hosted model.
 
-Production Claude registration remains disabled. The production runner
-still needs isolated Linux process and egress controls, durable exclusive
-room/Agent and transcript ownership, safe handling of ambiguous exits,
-and an authorized hosted-model acceptance. Do not attach this core to a
-personal or shared Claude Code session.
+For the formal Linux CLI and its isolation and local acceptance requirements,
+see [Claude Code reply runner](claude-runner.md). The Linux route uses the
+pinned SDK in a private namespace; the Go relay keeps provider credentials
+outside it. Linux tests use a deterministic substitute for the provider while
+running the actual host and Gateway. A hosted model and real room have not
+been accepted. Do not attach the runner to a personal or shared session.
 
 Run the no-model preflights from an isolated test account. These scripts create a disposable workspace and state directory and exclude inherited credentials. Supply an isolated npm prefix already containing the pinned official Claude Agent SDK when probing Claude. The Muse probe uses the existing native `muse` executable.
 
@@ -186,7 +187,7 @@ Use a separate test room and a fresh, service-owned runtime workspace and state 
 | --- | --- |
 | Codex | A service-owned Codex CLI state directory writable by the app-server process, and a sign-in or API credential authorized for that test identity and model. Confirm the reply-only runtime policy in the new profile, then run two synthetic mentions and verify distinct starts and one reply per original. Use the supported CLI auth procedure for the dedicated identity. |
 | OpenCode with Muse or another hosted provider | A separate OpenCode service and an owner-authorized provider/model binding configured inside that instance. First run the local fixture. Then run the equivalent two-turn acceptance with the authorized upstream model in the isolated test room. |
-| Claude Code | The pinned official SDK and dedicated provider authorization. An isolated test must show an effective empty tool/MCP inventory before forwarding room text, then correlate a real start and terminal result to its input. Registration stays disabled until those checks pass. |
+| Claude Code | The pinned official SDK and dedicated provider authorization. An isolated test must show an effective empty tool/MCP inventory before forwarding room text, then correlate a real start and terminal result to its input. Hosted room rollout requires that separate acceptance. |
 | Native Muse Code | A trusted native binary in an isolated service account with provider authorization for the test. Prove an empty effective toolset and bound start/completion receipts in stable MSP. Registration stays disabled until the tool isolation and real-model reply are verified. |
 
 Vendor instructions: [Codex authentication](https://developers.openai.com/codex/auth), [Claude Agent SDK hosting](https://code.claude.com/docs/en/agent-sdk/hosting), [Muse Code](https://dev.meta.ai/docs/muse-code), and [OpenCode provider configuration](https://opencode.ai/docs/providers).
