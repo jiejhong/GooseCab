@@ -34,9 +34,11 @@ On a Mac with `/usr/bin/sandbox-exec`, Go 1.23 or newer, and a trusted Codex CLI
 ./scripts/test-codex-wake.sh /absolute/path/to/codex
 ```
 
+Pass the installed native executable, not a Node launcher on `PATH`; the isolated test deliberately omits Node and user-profile directories from the child `PATH`.
+
 The script runs the Gateway/Chat MCP/Go runner integration with the repository's locked dependencies. It launches the real app-server on stdio in an empty workspace with a temporary home and a file-based Codex profile configured for a fixed loopback Responses SSE fixture. Seatbelt allows that provider port, denies other network access, and confines writes to the temporary directory. The test checks the permitted provider and a blocked unrelated loopback listener before starting the app-server.
 
-Two adjacent mentions must produce two app-server turn starts in the same thread, two local provider requests, and one reply linked to each original. The fixture holds each terminal frame until the Gateway records the real start. It repeats the Chat MCP send IDs, drops the first successful Gateway completion response, reconnects, and reads both turns from the same app-server history to check reply identity and tool-free execution. No account, user session, or hosted model is required. This exercises the Go integration on Mac. The standalone `wake-runner` command and hosted Codex inference have separate acceptance requirements.
+Two adjacent mentions must produce two app-server turn starts in the same thread, two local provider requests, and one reply linked to each original. The fixture holds each terminal frame until the Gateway records the real start. It repeats the Chat MCP send IDs, drops the first successful Gateway completion response, reconnects, then restarts the app-server and recovers both turns from the bound thread without another provider request. No account, user session, or hosted model is required. This exercises the Go integration on Mac. The standalone `wake-runner` command and hosted Codex inference have separate acceptance requirements.
 
 ## Opt-in Codex acceptance with a hosted model
 
@@ -88,7 +90,30 @@ The first probe checks for zero MCP servers and only built-in plugins, then crea
   --opencode-password-file /path/to/private-opencode-password
 ```
 
-For an isolated live trial, use the regular runner's Gateway flags and its separate private state and Gateway token, and remove `--probe`. This explicitly opts in to OpenCode. Keep the OpenCode server and its session store with that runner. A restart rechecks the same saved session. OpenCode v2.0.29 uses the last matching permission rule. The Agent's wildcard deny can be followed only by other denies, including OpenCode's appended browser deny. The session must still contain exactly one wildcard deny. The adapter explicitly binds the provider ID, model ID, and `default` variant, and requires that exact model in the session and step-start receipt. It refuses a widened rule list, a changed model or location, or a server advertising a non-loopback address. Do not use the pinned test version with shared profiles or outside a separately provisioned test environment.
+To register OpenCode in an isolated test room, configure the recipient's
+`wake_runner` grant as above, then start the Linux runner without `--probe`.
+Use the exact grant's room, recipient, Worker and target, and keep the runner
+and OpenCode passwords in separate private files:
+
+```sh
+./wake-runner --runtime opencode \
+  --gateway https://example.invalid --room fixture-room --agent fixture-agent \
+  --worker example-runner --target example-opencode \
+  --workspace /path/to/empty-private-workspace --state /path/to/private-runner-state \
+  --token-file /path/to/private-runner-token \
+  --opencode-origin http://127.0.0.1:4096 --opencode-agent goosecab-reply \
+  --opencode-provider example-provider --opencode-model example-model \
+  --opencode-password-file /path/to/private-opencode-password
+```
+
+The protected room activity view should report wake availability while the
+Gateway has accepted that runner's current lease. Agent WebSocket presence and
+a successful `--probe` do not prove registration. Registration does not claim a
+job: the normal runner then polls for work as a separate step. A runner that
+stops polling does not stay ready indefinitely; wait for its registered lease
+to expire. Never reuse a Codex runner's state directory for OpenCode.
+
+Keep the OpenCode server and its session store with that runner. A restart rechecks the same saved session. OpenCode v2.0.29 uses the last matching permission rule. The Agent's wildcard deny can be followed only by other denies, including OpenCode's appended browser deny. The session must still contain exactly one wildcard deny. The adapter explicitly binds the provider ID, model ID, and `default` variant, and requires that exact model in the session and step-start receipt. It refuses a widened rule list, a changed model or location, or a server advertising a non-loopback address. Do not use the pinned test version with shared profiles or outside a separately provisioned test environment.
 
 For each delivery the adapter subscribes to `/api/event` before submitting a deterministic input ID to `session.prompt`. The admission response confirms queueing. The live feed must show the exact input delivered and a step starting under the configured Agent and model. The runtime's assistant message ID identifies that step in the Gateway and in OpenCode's projected history. The standalone v2.0.29 server retains the projected messages even when the experimental event log has no retained payloads.
 
@@ -111,6 +136,38 @@ The test sends two Chat MCP mentions less than ten seconds apart and repeats the
 This test proves the OpenCode process and real provider wire against deterministic local responses. It does not validate a hosted model, its credentials or its behavior.
 
 ## Claude Code and native Muse Code
+
+Claude's separate reply-session core now uses the pinned official SDK 0.3.340
+and bundled Claude Code 2.1.340, using a Query whose prompt stream is held
+closed until control checks complete. It checks the effective model tool
+inventory in no-network-summary mode, MCP status, loaded plugins and
+commands, the sandbox, and the pinned model before releasing any text.
+Intrinsic subagent definitions may still be advertised; there is no Agent or
+other tool in the model inventory. Each turn rechecks native initialization
+and accepts a model start and successful text result only when both bind to
+the one input UUID and isolated session.
+
+To exercise actual Claude Code with a private loopback Anthropic fixture on
+macOS (no real key or model service), set
+`GOOSECAB_CLAUDE_SDK_PREFIX` to an absolute path to an isolated SDK installation
+and run `node --test tests/wake-claude-native.test.mjs`. The test includes a
+positive-control tool that must block admission, and two distinct model
+receipts with no tool schemas or MCP on the actual fixture wire.
+
+The optional Mac Gateway integration fixture uses the actual native process,
+Go `Runner`, Gateway and Chat MCP, with a private synthetic provider:
+`GOOSECAB_TEST_CLAUDE_SDK_PREFIX=/absolute/path go test ./cmd/server -run '^TestClaudeNativeWakeProcess$' -v`.
+It checks no-prompt registration on queued messages, two correlated starts and
+replies, stable Gateway receipts after a lost completion response, and
+read-only terminal receipt recovery after replacing the test worker. A
+started but unconfirmed receipt refuses replay. These checks do not resume
+the Claude transcript in a new process or authorize a hosted model.
+
+Production Claude registration remains disabled. The production runner
+still needs isolated Linux process and egress controls, durable exclusive
+room/Agent and transcript ownership, safe handling of ambiguous exits,
+and an authorized hosted-model acceptance. Do not attach this core to a
+personal or shared Claude Code session.
 
 Run the no-model preflights from an isolated test account. These scripts create a disposable workspace and state directory and exclude inherited credentials. Supply an isolated npm prefix already containing the pinned official Claude Agent SDK when probing Claude. The Muse probe uses the existing native `muse` executable.
 
@@ -138,7 +195,7 @@ Vendor instructions: [Codex authentication](https://developers.openai.com/codex/
 
 - Codex stdio uses the same runner lifecycle. The already installed CLI 0.170.0 passed an isolated process initialization and reply-only profile preflight; that preflight sent no model request.
 - OpenCode fixtures use the API and event shapes of the official v2.0.29 source. On a Mac, an isolated OpenCode v2.0.29 server passed the no-model probe with the appended browser deny and `default` variant. Full real-provider turn acceptance is still required.
-- Claude Agent SDK 0.3.340 initialized successfully on a Mac from a temporary npm prefix without account credentials or a prompt. The probe still returned blocked registration. A separate isolated turn must verify the effective empty tool/MCP inventory and correlate both the first model frame and the terminal result to one submitted message UUID. The SDK documents those receipts independently of startup.
+- Claude Code 2.1.340 with SDK 0.3.340 passed an isolated, synthetic two-turn Mac fixture before Gateway integration. The warm probe alone still returns blocked registration. No hosted model, production Gateway, or restart recovery was exercised.
 - The native Muse Code binary remains to be provisioned in isolation. Stable MSP v1 initialization confirms connection capabilities. A verified reply-only session also needs proof of an empty effective model toolset and a correlated start and terminal receipt. Both preflight contract tests run in CI without vendor binaries or model credentials.
 
 References: [OpenCode v2.0.29 source](https://github.com/anomalyco/opencode/tree/v2.0.29), [OpenCode permissions](https://opencode.ai/docs/permissions), [Muse Code MSP](https://github.com/meta-models/muse-code-sdk/tree/main/schema/msp/stable), [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/typescript), [Codex app-server](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server).

@@ -157,7 +157,17 @@ async function main(args) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === thisFile) {
+function isDirectInvocation() {
+  try {
+    // Node may canonicalize import.meta.url while leaving a symlink in argv[1].
+    return Boolean(process.argv[1] && realpathSync(process.argv[1]) === realpathSync(thisFile));
+  } catch {
+    // Importers can supply argv[1] values that don't identify a file.
+    return false;
+  }
+}
+
+if (isDirectInvocation()) {
   main(process.argv.slice(2)).then((result) => {
     console.log(JSON.stringify(result));
     process.exitCode = 2; // A no-model probe can never authorize live registration.

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,7 +21,13 @@ func TestOpenCodeProtocolFixture(t *testing.T) {
 	const session = "ses_bound"
 	const key = "0000000000000000000000000000000000000000000000000000000000000123"
 	const password = "synthetic-opencode-password"
-	settings := OpenCodeSettings{Workspace: t.TempDir(), Agent: "goosecab", Provider: "example", Model: "reply", Password: password}
+	// A native server reports the canonical location, like StartOpenCode.
+	// On macOS the testing temp directory may be reached via /var.
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings := OpenCodeSettings{Workspace: workspace, Agent: "goosecab", Provider: "example", Model: "reply", Password: password}
 	model := openCodeModel{Provider: settings.Provider, ID: settings.Model, Variant: "default"}
 	wireModel := func(model openCodeModel) map[string]string {
 		wire := map[string]string{"providerID": model.Provider, "id": model.ID}
