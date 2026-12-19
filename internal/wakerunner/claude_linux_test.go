@@ -104,7 +104,7 @@ func TestClaudeLinuxNativeAdapter(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatal("attestation sent provider traffic")
 	}
-	db, client, scope, events := claudeGateway(t, ctx)
+	db, client, scope, events := nativeLinuxGateway(t, ctx, "claude")
 	runner := Runner{Client: client, Runtime: initial, Journal: filepath.Join(state, "delivery.json")}
 	if err := runner.Register(ctx); err != nil {
 		t.Fatal(err)
@@ -164,7 +164,7 @@ func TestClaudeLinuxNativeAdapter(t *testing.T) {
 	}
 }
 
-func claudeGateway(t *testing.T, ctx context.Context) (*store.Store, *Client, store.RunnerScope, [2]string) {
+func nativeLinuxGateway(t *testing.T, ctx context.Context, runtime string) (*store.Store, *Client, store.RunnerScope, [2]string) {
 	t.Helper()
 	token := func() string {
 		raw := make([]byte, 32)
@@ -187,7 +187,7 @@ func claudeGateway(t *testing.T, ctx context.Context) (*store.Store, *Client, st
 	target, _ := member("target", false)
 	human, _ := member("writer", true)
 	grant, runnerToken := member("runner", false)
-	scope := store.RunnerScope{Room: "claude-linux-fixture", Agent: "target", RunnerBinding: protocol.RunnerBinding{Worker: "worker", Target: "native"}}
+	scope := store.RunnerScope{Room: runtime + "-linux-fixture", Agent: "target", RunnerBinding: protocol.RunnerBinding{Worker: "worker", Target: "native"}}
 	target.Runner = &gateway.RoomChatRunner{RunnerBinding: scope.RunnerBinding, TokenSHA256: grant.TokenSHA256}
 	server := httptest.NewUnstartedServer(nil)
 	ws := &gateway.WS{Store: db, Bus: eventbus.New()}
@@ -201,14 +201,14 @@ func claudeGateway(t *testing.T, ctx context.Context) (*store.Store, *Client, st
 	server.Config.Handler = room.Handler(http.NotFoundHandler())
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	client, err := NewClient(server.Client(), server.URL, scope.Room, scope.Agent, runnerToken, "claude-fixture-owner", scope.RunnerBinding)
+	client, err := NewClient(server.Client(), server.URL, scope.Room, scope.Agent, runnerToken, runtime+"-fixture-owner", scope.RunnerBinding)
 	if err != nil {
 		t.Fatal(err)
 	}
-	events := [2]string{"claude-linux-1", "claude-linux-2"}
+	events := [2]string{runtime + "-linux-1", runtime + "-linux-2"}
 	for i, id := range events {
 		event := protocol.Event{EventID: id, RoomID: scope.Room, Type: "chat.message", Actor: protocol.Actor{Kind: "human", ID: "writer"},
-			TS: time.Now(), Payload: map[string]any{"text": fmt.Sprintf("synthetic Claude wake %d", i+1)}}
+			TS: time.Now(), Payload: map[string]any{"text": fmt.Sprintf("synthetic %s wake %d", runtime, i+1)}}
 		if err := db.AppendTrackedRoomChat(ctx, &event, []protocol.Actor{{Kind: "agent", ID: scope.Agent}}, "",
 			map[string]protocol.RunnerBinding{scope.Agent: scope.RunnerBinding}); err != nil {
 			t.Fatal(err)

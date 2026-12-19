@@ -177,7 +177,7 @@ node scripts/wake-runtime-preflight.mjs claude /path/to/dedicated-npm-prefix
 node scripts/wake-runtime-preflight.mjs muse
 ```
 
-Claude Agent SDK 0.3.340 probes `startup` with no built-in tools, no MCP, no external settings or plugins, no permission prompts and a required sandbox. The official warm handle does not attest the effective tool inventory or a bound turn before a prompt. Native Muse probes stable MSP v1 over `muse serve` stdio, validates the isolated home and requests no connection capabilities. The v1 handshake does not attest a tool-empty model profile. Both probes emit a machine-readable blocked registration result (exit 2) even if the handshake succeeds. They cannot register a Gateway runner or forward room text. muse.ai web remains a separate integration.
+Claude Agent SDK 0.3.340 probes `startup` with no built-in tools, no MCP, no external settings or plugins, no permission prompts and a required sandbox. The official warm handle does not attest the effective tool inventory or a bound turn before a prompt. Native Muse probes stable MSP v1 over `muse serve` stdio, validates the isolated home and requests no connection capabilities. The v1 handshake does not attest a tool-empty model profile. Both probes emit a machine-readable blocked registration result (exit 2) even if the handshake succeeds. They cannot register a Gateway runner or forward room text. muse.ai web remains a separate integration. For the separate opt-in Linux route, see [Native Muse Code runner](native-muse-registration.md).
 
 ## Dedicated authentication for a real model
 
@@ -188,7 +188,7 @@ Use a separate test room and a fresh, service-owned runtime workspace and state 
 | Codex | A service-owned Codex CLI state directory writable by the app-server process, and a sign-in or API credential authorized for that test identity and model. Confirm the reply-only runtime policy in the new profile, then run two synthetic mentions and verify distinct starts and one reply per original. Use the supported CLI auth procedure for the dedicated identity. |
 | OpenCode with Muse or another hosted provider | A separate OpenCode service and an owner-authorized provider/model binding configured inside that instance. First run the local fixture. Then run the equivalent two-turn acceptance with the authorized upstream model in the isolated test room. |
 | Claude Code | The pinned official SDK and dedicated provider authorization. An isolated test must show an effective empty tool/MCP inventory before forwarding room text, then correlate a real start and terminal result to its input. Hosted room rollout requires that separate acceptance. |
-| Native Muse Code | A trusted native binary in an isolated service account with provider authorization for the test. Prove an empty effective toolset and bound start/completion receipts in stable MSP. Registration stays disabled until the tool isolation and real-model reply are verified. |
+| Native Muse Code | A trusted native binary in an isolated service account with provider authorization for the test. Use the pinned native runner and verify its offline isolation and original-linked receipts. Hosted room rollout requires a separate authorized model acceptance. |
 
 Vendor instructions: [Codex authentication](https://developers.openai.com/codex/auth), [Claude Agent SDK hosting](https://code.claude.com/docs/en/agent-sdk/hosting), [Muse Code](https://dev.meta.ai/docs/muse-code), and [OpenCode provider configuration](https://opencode.ai/docs/providers).
 

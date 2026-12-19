@@ -30,7 +30,7 @@ export function museHandshake(result, tempHome) {
   const museHome = result?.museHome;
   const version = result?.serverInfo?.version;
   const childHome = typeof museHome === 'string' ? resolve(museHome) : '';
-  if (result?.serverInfo?.name !== 'muse-session-server' ||
+  if (!['muse', 'muse-session-server'].includes(result?.serverInfo?.name) ||
       typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version) ||
       !childHome.startsWith(tempHome + sep) ||
       result?.schema?.version !== 1 || !/^sha256:[0-9a-f]{64}$/.test(result?.schema?.fingerprint ?? '') ||
@@ -83,7 +83,7 @@ async function probeMuse(home, workspace) {
     const deadline = new Promise((_, reject) => {
       timeout = setTimeout(() => reject(new Error('Muse serve initialization timed out')), 12000);
     });
-    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'goosecab-probe', version: '1.0.0' } } });
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'goosecab_probe', version: '1.0.0' } } });
     const init = await Promise.race([receive(wait, 1), failure, deadline]);
     const facts = museHandshake(init, home);
     send({ method: 'initialized' });

@@ -25,6 +25,8 @@ test('Muse MSP preflight rejects wrong schema, capabilities, or non-isolated hom
     grantedCapabilities: [],
   };
   assert.deepEqual(museHandshake(handshake, root), { version: '1.4.28', schema: 1, sandboxAvailable: false });
+  const released = { ...handshake, serverInfo: { name: 'muse', version: '1.5.1' } };
+  assert.deepEqual(museHandshake(released, root), { version: '1.5.1', schema: 1, sandboxAvailable: false });
   for (const override of [
     { museHome: '/unrelated/.muse' },
     { museHome: root + '-other/.muse' },

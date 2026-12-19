@@ -20,10 +20,13 @@ func TestRuntimeOptionsDoNotFallBackToAnotherRuntime(t *testing.T) {
 	unpinned.ClaudeModel = " "
 	mixed := claude
 	mixed.OpenCodeOrigin = "http://127.0.0.1:4096"
+	muse := bindingState{Runtime: "muse", MuseBinary: "/bin/vendor/muse", MuseModel: "pinned-muse-model"}
+	museOnCodex := muse
+	museOnCodex.Runtime = "codex"
 	for _, tc := range []struct {
-		name                         string
-		binding                      bindingState
-		openCodeKey, claudeKey, want string
+		name                                  string
+		binding                               bindingState
+		openCodeKey, claudeKey, museKey, want string
 	}{
 		{name: "legacy Codex", binding: bindingState{Runtime: "codex"}},
 		{name: "OpenCode", binding: bindingState{Runtime: "opencode"}, openCodeKey: "/tmp/opencode-key"},
@@ -33,9 +36,12 @@ func TestRuntimeOptionsDoNotFallBackToAnotherRuntime(t *testing.T) {
 		{name: "reject OpenCode options for Claude", binding: mixed, claudeKey: "/tmp/claude-key", want: "OpenCode flags require"},
 		{name: "require an explicit model", binding: unpinned, claudeKey: "/tmp/claude-key", want: "explicit model"},
 		{name: "reject relative key path", binding: claude, claudeKey: "claude-key", want: "absolute SDK"},
+		{name: "Muse", binding: muse, museKey: "/tmp/muse-key"},
+		{name: "reject Muse options for Codex", binding: museOnCodex, want: "Muse flags require"},
+		{name: "require Muse credential", binding: muse, want: "absolute binary"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateRuntimeOptions(tc.binding, tc.openCodeKey, tc.claudeKey)
+			err := validateRuntimeOptions(tc.binding, tc.openCodeKey, tc.claudeKey, tc.museKey)
 			if tc.want == "" && err != nil {
 				t.Fatalf("valid runtime options rejected: %v", err)
 			}
