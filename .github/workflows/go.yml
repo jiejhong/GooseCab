@@ -89,3 +89,8 @@ jobs:
           python tests/gateway-native-same-port-browser.py \
             "$RUNNER_TEMP/goosecab-gateway" "$RUNNER_TEMP/goosecab-baseline-agent" --chromium "$(command -v chromium)" \
             --allowlisted-demo-fixture "$RUNNER_TEMP/goosecab-demo.test"
+
+      - name: Exercise protected-room Agent invitations in the browser
+        run: |
+          python tests/gateway-room-chat-browser.py \
+            "$RUNNER_TEMP/goosecab-gateway" "$RUNNER_TEMP/goosecab-chat-mcp" "$RUNNER_TEMP/goosecab-demo.test" "$RUNNER_TEMP/goosecab-baseline-agent" --browser-only

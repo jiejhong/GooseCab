@@ -45,7 +45,8 @@ func (c *RoomChat) serveRunner(w http.ResponseWriter, r *http.Request, room stri
 	if !readRoomChatBody(w, r, 32<<10, &input) {
 		return
 	}
-	if input.Agent != agent || settings.runners[agent] != input.Binding || !runnerIdentifier(input.Owner) {
+	if input.Agent != agent || settings.runners[agent] != input.Binding || !runnerIdentifier(input.Owner) ||
+		(settings.invitedSessions[agent] != "" && settings.invitedSessions[agent] != input.Session) {
 		http.Error(w, "wake runner binding denied", http.StatusForbidden)
 		return
 	}

@@ -24,4 +24,4 @@ fi
 
 cd "$(dirname "$0")/.."
 GOOSECAB_TEST_CODEX_BIN="$binary" GOTOOLCHAIN=local \
-  go test -mod=readonly ./cmd/server -run '^TestCodexWakeRunnerProcess$' -count=1 -v
+  go test -mod=readonly ./cmd/server -run '^TestCodex(WakeRunner|InviteRunner)Process$' -count=1 -v

@@ -32,6 +32,7 @@ type Client struct {
 	http                     *http.Client
 	url, token, owner, agent string
 	binding                  protocol.RunnerBinding
+	nominatedSession         string
 }
 
 func NewClient(httpClient *http.Client, origin, room, agent, token, owner string, binding protocol.RunnerBinding) (*Client, error) {
@@ -51,8 +52,11 @@ func NewClient(httpClient *http.Client, origin, room, agent, token, owner string
 	return &Client{http: &h, url: u.String(), token: token, owner: owner, agent: agent, binding: binding}, nil
 }
 
+// BindInvitedSession adds the stable native session identifier approved by the owner.
+func (c *Client) BindInvitedSession(session string) { c.nominatedSession = session }
+
 func (c *Client) send(ctx context.Context, action string, job *protocol.RunnerJob, turn, reply string, out any) error {
-	input := protocol.RunnerRequest{Binding: c.binding, Agent: c.agent, Action: action, Owner: c.owner, TurnID: turn, Text: reply}
+	input := protocol.RunnerRequest{Binding: c.binding, Agent: c.agent, Action: action, Owner: c.owner, Session: c.nominatedSession, TurnID: turn, Text: reply}
 	if job != nil {
 		input.WakeID, input.Attempt = job.ID, job.Attempt
 	}

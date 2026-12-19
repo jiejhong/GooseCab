@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -37,7 +39,7 @@ func main() {
 
 func run() error {
 	var binding bindingState
-	var stateDir, tokenPath, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath string
+	var stateDir, tokenPath, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath, invitePath string
 	var probe bool
 	flag.StringVar(&binding.Runtime, "runtime", "codex", "reply runtime (codex, opencode, claude or muse)")
 	flag.BoolVar(&probe, "probe", false, "check a fresh local runtime session without contacting the Gateway or a hosted model")
@@ -60,8 +62,19 @@ func run() error {
 	flag.StringVar(&binding.Binding.Target, "target", "", "configured logical target")
 	flag.StringVar(&binding.Workspace, "workspace", "", "empty dedicated runtime working directory")
 	flag.StringVar(&stateDir, "state", "", "private durable runner state directory")
+	flag.StringVar(&invitePath, "invite-file", "", "private one-time Codex invitation URL file")
 	flag.StringVar(&tokenPath, "token-file", "", "private runner credential file")
 	flag.Parse()
+	if invitePath != "" {
+		if probe || binding.Runtime != "codex" || !filepath.IsAbs(invitePath) || !filepath.IsAbs(stateDir) {
+			return errors.New("invite-file requires a private absolute path, Codex runtime and a dedicated state directory")
+		}
+		candidatePath := filepath.Join(stateDir, "invite-token")
+		if tokenPath != "" && tokenPath != candidatePath {
+			return errors.New("use a fresh invited runner state and its dedicated invite-token")
+		}
+		tokenPath = candidatePath
+	}
 	if err := validateRuntimeOptions(binding, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath); err != nil {
 		return err
 	}
@@ -135,6 +148,11 @@ func run() error {
 	if err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		return errors.New("runner state directory is in use")
 	}
+	if invitePath != "" {
+		if err = ensureInviteToken(tokenPath); err != nil {
+			return err
+		}
+	}
 	token, err := readPrivateCredential(tokenPath)
 	if err != nil {
 		return err
@@ -176,6 +194,23 @@ func run() error {
 	if binding.Thread == "" {
 		binding.Thread = runtime.ThreadID()
 		if err = wakerunner.WritePrivate(bindingPath, binding); err != nil {
+			return err
+		}
+	}
+	if binding.Runtime == "codex" && tokenPath == filepath.Join(stateDir, "invite-token") {
+		client.BindInvitedSession(binding.Thread)
+	}
+	if invitePath != "" {
+		link, err := readPrivateCredential(invitePath)
+		if err != nil {
+			return err
+		}
+		inviteCtx, inviteCancel := context.WithTimeout(ctx, 65*time.Minute)
+		err = wakerunner.AwaitCodexInvite(inviteCtx, nil, link, binding.Origin, binding.Room, binding.Agent, token, binding.Thread, binding.Binding, func() {
+			fmt.Fprintln(os.Stderr, "Invitation claimed; waiting for room owner approval.")
+		})
+		inviteCancel()
+		if err != nil {
 			return err
 		}
 	}
@@ -301,6 +336,38 @@ func requireCredentialOutsideRuntimeMounts(path string, mounts []string) error {
 		}
 	}
 	return nil
+}
+
+func ensureInviteToken(path string) error {
+	if _, err := os.Lstat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err = f.WriteString(base64.RawURLEncoding.EncodeToString(raw)); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func readPrivateCredential(path string) (string, error) {

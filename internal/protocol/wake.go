@@ -24,6 +24,7 @@ type RunnerRequest struct {
 	Agent   string        `json:"agent"`
 	Action  string        `json:"action"`
 	Owner   string        `json:"owner"`
+	Session string        `json:"session,omitempty"`
 	WakeID  string        `json:"wake_id,omitempty"`
 	Attempt int           `json:"attempt,omitempty"`
 	TurnID  string        `json:"turn_id,omitempty"`

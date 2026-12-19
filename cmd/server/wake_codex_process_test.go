@@ -86,6 +86,61 @@ func TestCodexWakeRunnerProcess(t *testing.T) {
 	t.Log("verified two native Codex turns and one tool-free reply per original; both turns recovered after app-server restart without resubmission")
 }
 
+func TestCodexInviteRunnerProcess(t *testing.T) {
+	binary := os.Getenv("GOOSECAB_TEST_CODEX_BIN")
+	if binary == "" {
+		t.Skip("run the trusted Codex native process fixture")
+	}
+	if runtime.GOOS != "darwin" || !filepath.IsAbs(binary) {
+		t.Fatal("the real Codex fixture requires macOS Seatbelt and an absolute executable path")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Second)
+	defer cancel()
+	const reply = "synthetic native invite reply"
+	requests := make(chan wakeProcessRequest)
+	provider := &codexWakeProvider{requests: requests, cases: []wakeProcessCase{
+		{"invite-native", "synthetic invite message", reply},
+	}}
+	server := httptest.NewServer(provider)
+	defer server.Close()
+	workspace := prepareCodexWakeProcess(t, ctx, binary, server.URL)
+	initCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+	engine, err := wakerunner.StartCodex(initCtx, ctx, workspace, "")
+	stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	go func() {
+		select {
+		case req := <-requests:
+			close(req.release)
+		case <-ctx.Done():
+		}
+	}()
+	firstThread := engine.ThreadID()
+	runProtectedInviteLifecycle(t, &inviteProbeRuntime{Runtime: engine, provider: provider, session: firstThread, t: t}, reply)
+	if provider.accepted.Load() != 1 || provider.rejected.Load() != 0 || engine.ThreadID() != firstThread {
+		t.Fatalf("expected one native bound turn only, accepted=%d rejected=%d", provider.accepted.Load(), provider.rejected.Load())
+	}
+}
+
+type inviteProbeRuntime struct {
+	wakerunner.Runtime
+	provider *codexWakeProvider
+	session  string
+	t        *testing.T
+}
+
+func (r *inviteProbeRuntime) ThreadID() string { return r.session }
+
+func (r *inviteProbeRuntime) Ready(ctx context.Context) error {
+	if r.provider.accepted.Load() != 0 || r.provider.rejected.Load() != 0 {
+		r.t.Fatal("invitation approval or readiness called a model before the first real mention")
+	}
+	return r.Runtime.Ready(ctx)
+}
+
 func prepareCodexWakeProcess(t *testing.T, ctx context.Context, binary, provider string) string {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -184,6 +239,7 @@ type codexWakeProvider struct {
 	accepted atomic.Int32
 	rejected atomic.Int32
 	seen     [2]atomic.Bool
+	cases    []wakeProcessCase
 }
 
 func (p *codexWakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -201,7 +257,11 @@ func (p *codexWakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.reject(w)
 		return
 	}
-	for i, entry := range codexWakeCases {
+	cases := p.cases
+	if len(cases) == 0 {
+		cases = codexWakeCases[:]
+	}
+	for i, entry := range cases {
 		if !strings.HasSuffix(input, "\n"+entry.text) {
 			continue
 		}
