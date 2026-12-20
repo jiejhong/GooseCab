@@ -133,12 +133,20 @@ func TestWakeRunnerThroughChatMCP(t *testing.T) {
 		}
 		return *result.Recipients[0].Runner
 	}
-	activity := roomChatHTTP(t, server, http.MethodGet, "/api/room-chat/activity?room_id="+room, "GooseCabRoom "+humanToken, "", "", 200)
+	var activity []byte
 	var presence struct {
 		Online []string `json:"online_agents"`
 	}
-	if err := json.Unmarshal(activity, &presence); err != nil || !slices.Contains(presence.Online, "ordinary") {
-		t.Fatalf("ordinary MCP connection not online: %s (%v)", activity, err)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		activity = roomChatHTTP(t, server, http.MethodGet, "/api/room-chat/activity?room_id="+room, "GooseCabRoom "+humanToken, "", "", 200)
+		if err := json.Unmarshal(activity, &presence); err == nil && slices.Contains(presence.Online, "ordinary") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ordinary MCP connection not online before deadline: %s", activity)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	send("from-agent:ordinary", "@ordinary fixture")
 	if status := receipt("from-agent:ordinary"); status.Delivery != "no_adapter" || status.WakeID != "" {
