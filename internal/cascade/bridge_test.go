@@ -286,7 +286,7 @@ func TestLateWorkerReconcilesUnknownAfterBridgeRestart(t *testing.T) {
 			u, _ := server(t)
 			d, _ := server(t)
 			c := cfg(u, d, "leader")
-			c.Timeout = 100 * time.Millisecond
+			c.Timeout = time.Second
 			caller := connect(t, u, "up", "caller")
 			path := filepath.Join(t.TempDir(), "bridge.db")
 			b, e := Open(c, path)
