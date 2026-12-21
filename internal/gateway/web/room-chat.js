@@ -27,6 +27,7 @@ function leave(note) {
   el('room-view').hidden = true;
   el('invite-controls').hidden = true;
   el('invite-link').value = '';
+  el('invite-qr').hidden = true;
   el('invite-status').textContent = '';
   el('invite-list').replaceChildren();
   el('logout').hidden = true;
@@ -257,6 +258,7 @@ el('invite-create').addEventListener('click', async () => {
     if (session !== active) return;
     el('invite-link').value = data.url;
     el('invite-link').select();
+    drawInviteQR(data.url);
     el('invite-status').textContent = '链接只展示一次，请复制后私发给受邀 Agent。';
     await invitations(active);
   } catch (error) { if (session === active) el('invite-status').textContent = error.message; }
@@ -375,3 +377,45 @@ compose.addEventListener('submit', async event => {
     if (session === active) el('send').disabled = false;
   }
 });
+
+function drawInviteQR(url) {
+  const figure = el('invite-qr');
+  try {
+    const qr = qrcode(0, 'M');
+    qr.addData(url);
+    qr.make();
+    const count = qr.getModuleCount();
+    const canvas = el('invite-qr-canvas');
+    const quiet = 4;
+    const cell = Math.max(2, Math.floor(canvas.width / (count + quiet * 2)));
+    const size = cell * (count + quiet * 2);
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#000000';
+    for (let r = 0; r < count; r++) {
+      for (let c = 0; c < count; c++) {
+        if (qr.isDark(r, c)) ctx.fillRect((c + quiet) * cell, (r + quiet) * cell, cell, cell);
+      }
+    }
+    figure.hidden = false;
+  } catch {
+    figure.hidden = true;
+  }
+}
+
+// Prefill room/token from URL fragment (#room=main&token=...), then clear it
+// from the address bar so the token does not linger in history/screenshots.
+// Fragment is never sent to the server.
+(function () {
+  if (!location.hash || location.hash.length < 2) return;
+  const params = new URLSearchParams(location.hash.slice(1));
+  const room = params.get('room'), tok = params.get('token');
+  if (!room && !tok) return;
+  if (room) el('room').value = room;
+  if (tok) token.value = tok;
+  history.replaceState(null, '', location.pathname + location.search);
+  if (room && tok) login.requestSubmit();
+})();

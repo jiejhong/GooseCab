@@ -12,6 +12,7 @@ label{display:block;margin:4px 0}input,select,button,textarea{font:inherit;paddi
 textarea{display:block;width:95%;margin:6px 0}button{cursor:pointer;color:white;background:#245d48;margin:.2rem}
 button:disabled{opacity:.55;cursor:default}ol{padding-left:24px}li{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:10px}
 </style>
+<script defer src="/room-chat/qrcode.js"></script>
 <script defer src="/room-chat.js"></script>
 </head>
 <body>
@@ -36,6 +37,7 @@ button:disabled{opacity:.55;cursor:default}ol{padding-left:24px}li{white-space:p
 <label>有效期（分钟）<input type="number" id="invite-minutes" min="1" max="60" value="15"></label>
 <button type="button" id="invite-create">生成一次性邀请链接</button>
 <label>邀请链接 <input id="invite-link" readonly size="36" autocomplete="off"></label>
+<figure id="invite-qr" hidden><canvas id="invite-qr-canvas" width="264" height="264" role="img" aria-label="邀请链接二维码"></canvas><figcaption>扫码打开邀请链接（内容为完整 URL，本地渲染）</figcaption></figure>
 <p id="invite-status" role="status"></p>
 <ol id="invite-list"></ol>
 </section>
