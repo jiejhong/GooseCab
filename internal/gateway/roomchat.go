@@ -25,7 +25,7 @@ const (
 	roomChatExportPath = "/api/room-chat/export.html"
 )
 
-//go:embed web/room-chat.html web/room-chat.js web/invite-agent.html web/invite-agent.js
+//go:embed web/room-chat.html web/room-chat.js web/qrcode.js web/invite-agent.html web/invite-agent.js
 var roomChatAssets embed.FS
 
 type RoomChat struct {
@@ -115,7 +115,7 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 				scopedLegacy = scopedLegacy || c.ProtectedRoom(room)
 			}
 		}
-		if !scopedLegacy && path != "/room-chat" && path != "/room-chat.js" && path != "/room-chat/invite" && path != "/room-chat/invite.js" && !strings.HasPrefix(path, "/api/room-chat/") {
+		if !scopedLegacy && path != "/room-chat" && path != "/room-chat.js" && path != "/room-chat/qrcode.js" && path != "/room-chat/invite" && path != "/room-chat/invite.js" && !strings.HasPrefix(path, "/api/room-chat/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -129,7 +129,7 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 		}
 		method := http.MethodGet
 		switch path {
-		case "/room-chat", "/room-chat.js", "/api/room-chat/session", "/api/room-chat/history", "/api/room-chat/activity", "/api/room-chat/unread", roomChatAgentPath, roomChatExportPath,
+		case "/room-chat", "/room-chat.js", "/room-chat/qrcode.js", "/api/room-chat/session", "/api/room-chat/history", "/api/room-chat/activity", "/api/room-chat/unread", roomChatAgentPath, roomChatExportPath,
 			"/api/room-chat/mentions", "/api/room-chat/mentions/status", "/room-chat/invite", "/room-chat/invite.js", "/api/room-chat/invites":
 		case "/api/room-chat/messages", "/api/room-chat/unread/ack", "/api/room-chat/mentions/ack", roomChatRunnerPath, "/api/room-chat/invites/manage", "/api/room-chat/invites/claim":
 			method = http.MethodPost
@@ -152,10 +152,13 @@ func (c *RoomChat) Handler(next http.Handler) http.Handler {
 			http.Error(w, "room chat requires its same origin", http.StatusForbidden)
 			return
 		}
-		if path == "/room-chat" || path == "/room-chat.js" || path == "/room-chat/invite" || path == "/room-chat/invite.js" {
+		if path == "/room-chat" || path == "/room-chat.js" || path == "/room-chat/qrcode.js" || path == "/room-chat/invite" || path == "/room-chat/invite.js" {
 			name, typ := "room-chat.html", "text/html; charset=utf-8"
 			if path == "/room-chat.js" {
 				name, typ = "room-chat.js", "text/javascript; charset=utf-8"
+			}
+			if path == "/room-chat/qrcode.js" {
+				name, typ = "qrcode.js", "text/javascript; charset=utf-8"
 			}
 			if path == "/room-chat/invite" {
 				name = "invite-agent.html"
