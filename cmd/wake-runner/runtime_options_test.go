@@ -3,6 +3,7 @@
 package main
 
 import (
+	"github.com/jiejhong/GooseCab/internal/protocol"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,9 @@ func TestRuntimeOptionsDoNotFallBackToAnotherRuntime(t *testing.T) {
 		{name: "legacy Codex", binding: bindingState{Runtime: "codex"}},
 		{name: "OpenCode", binding: bindingState{Runtime: "opencode"}, openCodeKey: "/tmp/opencode-key"},
 		{name: "Claude", binding: claude, claudeKey: "/tmp/claude-key"},
+		{name: "Claude channel", binding: bindingState{Runtime: "claude", Binding: protocol.RunnerBinding{Engine: "claude"}, ClaudeChannelState: "/tmp/channel"}},
+		{name: "Claude channel refuses isolated credential", binding: bindingState{Runtime: "claude", Binding: protocol.RunnerBinding{Engine: "claude"}, ClaudeChannelState: "/tmp/channel"}, claudeKey: "/tmp/key", want: "live Claude requires"},
+		{name: "Claude channel cannot be used by Codex", binding: bindingState{Runtime: "codex", ClaudeChannelState: "/tmp/channel"}, want: "claude-channel-state requires"},
 		{name: "unknown runtime", binding: bindingState{Runtime: "not-a-runtime"}, want: "unknown reply runtime"},
 		{name: "reject Claude options for Codex", binding: codex, want: "Claude flags require"},
 		{name: "reject OpenCode options for Claude", binding: mixed, claudeKey: "/tmp/claude-key", want: "OpenCode flags require"},
