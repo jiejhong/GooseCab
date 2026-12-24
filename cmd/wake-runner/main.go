@@ -26,7 +26,7 @@ type bindingState struct {
 	Origin, Room, Agent, Workspace, Owner, Thread                           string
 	Binding                                                                 protocol.RunnerBinding
 	Runtime, OpenCodeOrigin, OpenCodeAgent, OpenCodeProvider, OpenCodeModel string
-	ClaudeSDKPrefix, ClaudeBridgeScript, ClaudeModel                        string
+	ClaudeSDKPrefix, ClaudeBridgeScript, ClaudeModel, ClaudeChannelState    string
 	MuseBinary, MuseModel                                                   string
 }
 
@@ -49,6 +49,7 @@ func run() error {
 	flag.StringVar(&binding.OpenCodeProvider, "opencode-provider", "", "OpenCode provider ID")
 	flag.StringVar(&binding.OpenCodeModel, "opencode-model", "", "OpenCode model ID")
 	flag.StringVar(&openCodePasswordPath, "opencode-password-file", "", "private isolated OpenCode server password file")
+	flag.StringVar(&binding.ClaudeChannelState, "claude-channel-state", "", "private Claude Code Channel bridge directory (live mode only)")
 	flag.StringVar(&binding.ClaudeSDKPrefix, "claude-sdk-prefix", "", "absolute path to the pinned isolated Claude Agent SDK installation")
 	flag.StringVar(&binding.ClaudeBridgeScript, "claude-bridge-script", "", "absolute path to the installed GooseCab Claude bridge")
 	flag.StringVar(&binding.ClaudeModel, "claude-model", "", "exact model ID authorized for the Claude runner")
@@ -56,7 +57,7 @@ func run() error {
 	flag.StringVar(&binding.MuseBinary, "muse-binary", "", "absolute path to the pinned native Muse Code executable")
 	flag.StringVar(&binding.MuseModel, "muse-model", "", "exact model ID authorized for the Muse Code runner")
 	flag.StringVar(&museAPIKeyPath, "muse-api-key-file", "", "private Muse provider credential file")
-	flag.StringVar(&binding.Binding.Engine, "live-engine", "", "opt in to the owner-approved live thread; only the codex engine is wakeable in this release")
+	flag.StringVar(&binding.Binding.Engine, "live-engine", "", "opt in to the owner-approved live thread; Codex or manually reviewed Claude Channel")
 	flag.StringVar(&liveThread, "live-thread", "", "exact native session ID of the owner-approved live thread required by live-engine")
 	flag.BoolVar(&liveAttest, "live-attest", false, "explicitly attest that this native thread holds no data beyond what the room may see; required together with live-engine and recorded with the invite claim")
 	flag.StringVar(&binding.Origin, "gateway", "", "Gateway HTTPS origin")
@@ -66,12 +67,12 @@ func run() error {
 	flag.StringVar(&binding.Binding.Target, "target", "", "configured logical target")
 	flag.StringVar(&binding.Workspace, "workspace", "", "empty dedicated runtime working directory")
 	flag.StringVar(&stateDir, "state", "", "private durable runner state directory")
-	flag.StringVar(&invitePath, "invite-file", "", "private one-time Codex invitation URL file")
+	flag.StringVar(&invitePath, "invite-file", "", "private one-time invitation URL file")
 	flag.StringVar(&tokenPath, "token-file", "", "private runner credential file")
 	flag.Parse()
 	if invitePath != "" {
-		if probe || binding.Runtime != "codex" || !filepath.IsAbs(invitePath) || !filepath.IsAbs(stateDir) {
-			return errors.New("invite-file requires a private absolute path, Codex runtime and a dedicated state directory")
+		if probe || (binding.Runtime != "codex" && !(binding.Runtime == "claude" && binding.Binding.Engine == "claude")) || !filepath.IsAbs(invitePath) || !filepath.IsAbs(stateDir) {
+			return errors.New("invite-file requires a private absolute path, Codex or Claude live runtime, and a dedicated state directory")
 		}
 		candidatePath := filepath.Join(stateDir, "invite-token")
 		if tokenPath != "" && tokenPath != candidatePath {
@@ -82,18 +83,15 @@ func run() error {
 	if err := validateRuntimeOptions(binding, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath); err != nil {
 		return err
 	}
-	if binding.Binding.Engine != "" && (binding.Binding.Engine != binding.Runtime || (binding.Runtime != "codex" && binding.Runtime != "opencode")) {
-		return errors.New("live-engine requires the matching codex or opencode runtime; Claude and Muse live threads are not yet wakeable")
-	}
-	if binding.Binding.Engine != "" && binding.Runtime != "codex" {
-		return errors.New("only the Codex live thread is wakeable in this release; OpenCode, Claude and Muse stay isolated and reply-only")
+	if binding.Binding.Engine != "" && (binding.Binding.Engine != binding.Runtime || (binding.Runtime != "codex" && binding.Runtime != "claude")) {
+		return errors.New("live-engine requires the matching codex or claude runtime")
 	}
 	if (liveThread != "") != (binding.Binding.Engine != "") {
 		return errors.New("live-thread must be supplied together with live-engine")
 	}
 	if binding.Binding.Engine != "" {
-		if binding.Runtime == "codex" && !wakerunner.CodexThreadUUID(liveThread) {
-			return errors.New("live-thread requires the exact native Codex thread UUID")
+		if (binding.Runtime == "codex" && !wakerunner.CodexThreadUUID(liveThread)) || (binding.Runtime == "claude" && !wakerunner.ClaudeThreadUUID(liveThread)) {
+			return errors.New("live-thread requires the exact native session UUID")
 		}
 	}
 	// The live engine may never run without the thread owner's explicit
@@ -133,7 +131,7 @@ func run() error {
 	if err != nil || len(workspace) != 0 {
 		return errors.New("reply runtime workspace must be empty")
 	}
-	if binding.Runtime == "claude" || binding.Runtime == "muse" {
+	if (binding.Runtime == "claude" && binding.Binding.Engine == "") || binding.Runtime == "muse" {
 		// Both credentials belong to the Go parent, never the vendor worker.
 		mounts := []string{binding.Workspace, "/usr/bin", "/usr/lib", "/usr/lib64", "/lib", "/lib64", "/bin", "/usr/share/nodejs"}
 		keyPath := claudeAPIKeyPath
@@ -159,7 +157,7 @@ func run() error {
 	defer stop()
 	if probe {
 		probeState := ""
-		if binding.Runtime == "claude" || binding.Runtime == "muse" {
+		if (binding.Runtime == "claude" && binding.Binding.Engine == "") || binding.Runtime == "muse" {
 			var err error
 			probeState, err = os.MkdirTemp("", "goosecab-wake-probe-")
 			if err != nil {
@@ -246,7 +244,7 @@ func run() error {
 	if binding.Binding.Engine != "" && runtime.ThreadID() != binding.Thread {
 		return errors.New("the engine bound a different session than the owner-approved live thread")
 	}
-	if binding.Runtime == "codex" && tokenPath == filepath.Join(stateDir, "invite-token") {
+	if (binding.Runtime == "codex" || binding.Binding.Engine != "") && tokenPath == filepath.Join(stateDir, "invite-token") {
 		client.BindInvitedSession(binding.Thread)
 	}
 	if invitePath != "" {
@@ -255,7 +253,7 @@ func run() error {
 			return err
 		}
 		inviteCtx, inviteCancel := context.WithTimeout(ctx, 65*time.Minute)
-		err = wakerunner.AwaitCodexInvite(inviteCtx, nil, link, binding.Origin, binding.Room, binding.Agent, token, binding.Thread, binding.Binding, func() {
+		err = wakerunner.AwaitRuntimeInvite(inviteCtx, nil, link, binding.Origin, binding.Room, binding.Agent, token, binding.Thread, binding.Runtime, binding.Binding, func() {
 			fmt.Fprintln(os.Stderr, "Invitation claimed; waiting for room owner approval.")
 		})
 		inviteCancel()
@@ -335,7 +333,15 @@ func validateRuntimeOptions(binding bindingState, openCodePasswordPath, claudeAP
 		binding.ClaudeModel != "" || claudeAPIKeyPath != "") {
 		return errors.New("Claude flags require the Claude runtime")
 	}
-	if binding.Runtime == "claude" && (!filepath.IsAbs(binding.ClaudeSDKPrefix) ||
+	if binding.ClaudeChannelState != "" && (binding.Runtime != "claude" || binding.Binding.Engine != "claude") {
+		return errors.New("claude-channel-state requires live Claude")
+	}
+	if binding.Runtime == "claude" && binding.Binding.Engine == "claude" {
+		if !filepath.IsAbs(binding.ClaudeChannelState) || binding.ClaudeSDKPrefix != "" || binding.ClaudeBridgeScript != "" || binding.ClaudeModel != "" || claudeAPIKeyPath != "" {
+			return errors.New("live Claude requires private channel state only, not isolated SDK/provider flags")
+		}
+	}
+	if binding.Runtime == "claude" && binding.Binding.Engine != "claude" && (!filepath.IsAbs(binding.ClaudeSDKPrefix) ||
 		!filepath.IsAbs(binding.ClaudeBridgeScript) || !filepath.IsAbs(claudeAPIKeyPath) ||
 		strings.TrimSpace(binding.ClaudeModel) == "" || strings.TrimSpace(binding.ClaudeModel) != binding.ClaudeModel) {
 		return errors.New("Claude runtime requires absolute SDK, bridge and key-file paths and an explicit model")
@@ -368,6 +374,9 @@ func startRuntime(ctx, lifetime context.Context, binding bindingState, stateDir,
 			Provider: binding.OpenCodeProvider, Model: binding.OpenCodeModel, Password: password,
 		}, binding.Thread)
 	case "claude":
+		if binding.Binding.Engine == "claude" {
+			return wakerunner.StartClaudeLive(ctx, binding.ClaudeChannelState, binding.Thread)
+		}
 		apiKey, err := readPrivateCredential(claudeAPIKeyPath)
 		if err != nil {
 			return nil, err
