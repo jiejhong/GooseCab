@@ -39,8 +39,9 @@ func main() {
 
 func run() error {
 	var binding bindingState
-	var stateDir, tokenPath, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath, invitePath string
+	var stateDir, tokenPath, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath, invitePath, liveThread string
 	var probe bool
+	var liveAttest bool
 	flag.StringVar(&binding.Runtime, "runtime", "codex", "reply runtime (codex, opencode, claude or muse)")
 	flag.BoolVar(&probe, "probe", false, "check a fresh local runtime session without contacting the Gateway or a hosted model")
 	flag.StringVar(&binding.OpenCodeOrigin, "opencode-origin", "", "isolated OpenCode HTTP loopback origin")
@@ -55,6 +56,9 @@ func run() error {
 	flag.StringVar(&binding.MuseBinary, "muse-binary", "", "absolute path to the pinned native Muse Code executable")
 	flag.StringVar(&binding.MuseModel, "muse-model", "", "exact model ID authorized for the Muse Code runner")
 	flag.StringVar(&museAPIKeyPath, "muse-api-key-file", "", "private Muse provider credential file")
+	flag.StringVar(&binding.Binding.Engine, "live-engine", "", "opt in to the owner-approved live thread; only the codex engine is wakeable in this release")
+	flag.StringVar(&liveThread, "live-thread", "", "exact native session ID of the owner-approved live thread required by live-engine")
+	flag.BoolVar(&liveAttest, "live-attest", false, "explicitly attest that this native thread holds no data beyond what the room may see; required together with live-engine and recorded with the invite claim")
 	flag.StringVar(&binding.Origin, "gateway", "", "Gateway HTTPS origin")
 	flag.StringVar(&binding.Room, "room", "", "authorized room")
 	flag.StringVar(&binding.Agent, "agent", "", "authorized recipient")
@@ -77,6 +81,39 @@ func run() error {
 	}
 	if err := validateRuntimeOptions(binding, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath); err != nil {
 		return err
+	}
+	if binding.Binding.Engine != "" && (binding.Binding.Engine != binding.Runtime || (binding.Runtime != "codex" && binding.Runtime != "opencode")) {
+		return errors.New("live-engine requires the matching codex or opencode runtime; Claude and Muse live threads are not yet wakeable")
+	}
+	if binding.Binding.Engine != "" && binding.Runtime != "codex" {
+		return errors.New("only the Codex live thread is wakeable in this release; OpenCode, Claude and Muse stay isolated and reply-only")
+	}
+	if (liveThread != "") != (binding.Binding.Engine != "") {
+		return errors.New("live-thread must be supplied together with live-engine")
+	}
+	if binding.Binding.Engine != "" {
+		if binding.Runtime == "codex" && !wakerunner.CodexThreadUUID(liveThread) {
+			return errors.New("live-thread requires the exact native Codex thread UUID")
+		}
+	}
+	// The live engine may never run without the thread owner's explicit
+	// attestation that this thread's data visibility is authorized for this
+	// room. The runner cannot technically constrain MCP servers, plugins or
+	// accumulated thread context, so the attestation is a hard gate: it is
+	// recorded with the invite claim and the Gateway refuses a live binding
+	// without it.
+	if binding.Binding.Engine != "" && !liveAttest {
+		return errors.New("live-engine requires --live-attest: the thread owner must explicitly attest that this native thread holds no data beyond what the room may see")
+	}
+	if binding.Binding.Engine == "" && liveAttest {
+		return errors.New("--live-attest requires live-engine")
+	}
+	binding.Binding.LiveAttestation = liveAttest
+	if binding.Binding.Engine != "" && liveThread != "" {
+		// Pin the approved native thread into the binding before any saved
+		// state is compared, so a restart with a different --live-thread fails
+		// against the stored binding instead of silently rebinding.
+		binding.Thread = liveThread
 	}
 	if os.Geteuid() == 0 || !filepath.IsAbs(binding.Workspace) ||
 		(!probe && (binding.Agent == "" || !filepath.IsAbs(stateDir) || !filepath.IsAbs(tokenPath))) {
@@ -137,7 +174,11 @@ func run() error {
 			return err
 		}
 		defer runtime.Close()
-		fmt.Printf("%s: isolated session, reply-only policy and transport verified; no Gateway or hosted model contacted\n", binding.Runtime)
+		if binding.Binding.Engine != "" {
+			fmt.Printf("%s: live thread %s bound and verified; no Gateway or hosted model contacted\n", binding.Runtime, binding.Thread)
+		} else {
+			fmt.Printf("%s: isolated session, reply-only policy and transport verified; no Gateway or hosted model contacted\n", binding.Runtime)
+		}
 		return nil
 	}
 	dir, err := os.Open(stateDir)
@@ -168,6 +209,11 @@ func run() error {
 		if prior.Runtime == "" {
 			prior.Runtime = "codex"
 		}
+		// binding.Thread already holds the requested --live-thread. A restart
+		// with a different live thread must fail before saved state is used.
+		if prior.Binding.Engine != "" && binding.Thread != "" && prior.Thread != binding.Thread {
+			return errors.New("runner state is bound to a different live thread than --live-thread")
+		}
 		binding.Owner, binding.Thread = prior.Owner, prior.Thread
 		if binding != prior {
 			return errors.New("runner state belongs to a different Gateway, room, recipient or target")
@@ -191,11 +237,14 @@ func run() error {
 		return err
 	}
 	defer runtime.Close()
-	if binding.Thread == "" {
+	if binding.Thread == "" && binding.Binding.Engine == "" {
 		binding.Thread = runtime.ThreadID()
 		if err = wakerunner.WritePrivate(bindingPath, binding); err != nil {
 			return err
 		}
+	}
+	if binding.Binding.Engine != "" && runtime.ThreadID() != binding.Thread {
+		return errors.New("the engine bound a different session than the owner-approved live thread")
 	}
 	if binding.Runtime == "codex" && tokenPath == filepath.Join(stateDir, "invite-token") {
 		client.BindInvitedSession(binding.Thread)
@@ -215,20 +264,48 @@ func run() error {
 		}
 	}
 	runner := wakerunner.Runner{Client: client, Runtime: runtime, Journal: filepath.Join(stateDir, "delivery.json")}
+	// Busy retries must stay under the 30-second registration lease so the
+	// room keeps showing this runner as ready while the owner's thread works.
+	busyPause := 5 * time.Second
+	const busyPauseMax = 20 * time.Second
 	for ctx.Err() == nil {
 		stepCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 		worked, err := runner.Step(stepCtx)
 		cancel()
 		switch {
-		case errors.Is(err, wakerunner.ErrLease), errors.Is(err, wakerunner.ErrUnavailable), errors.Is(err, wakerunner.ErrRuntimePending):
+		case errors.Is(err, wakerunner.ErrBusy):
+			// The owner's thread is still active. Back off gently instead of
+			// spawning a probe every second.
 			fmt.Fprintln(os.Stderr, err)
-		case binding.Runtime == "opencode" && errors.Is(err, wakerunner.ErrRuntimeLost):
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(busyPause):
+			}
+			if busyPause < busyPauseMax {
+				busyPause *= 2
+			}
+			continue
+		case errors.Is(err, wakerunner.ErrLease), errors.Is(err, wakerunner.ErrUnavailable), errors.Is(err, wakerunner.ErrRuntimePending), errors.Is(err, wakerunner.ErrRuntimeQueued):
+			// These are recoverable states: the delivery stays queued or
+			// pending and the next Step retries (recovery re-reads the
+			// persisted history instead of re-running a possibly-started
+			// turn).
+			fmt.Fprintln(os.Stderr, err)
+		case errors.Is(err, wakerunner.ErrRuntimeLost) && (binding.Binding.Engine != "" || binding.Runtime == "opencode"):
+			// Only the live engine and OpenCode re-establish their runtime
+			// across Steps (the live engine redials the daemon for every
+			// operation), so an unconfirmed turn keeps the runner alive and
+			// the next Step recovers. A dead Claude or Muse worker never
+			// respawns: exiting keeps the failure visible instead of
+			// looping forever.
 			fmt.Fprintln(os.Stderr, err)
 		case err != nil:
 			return err
 		case worked:
 			continue
 		}
+		busyPause = 5 * time.Second
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -277,6 +354,9 @@ func validateRuntimeOptions(binding bindingState, openCodePasswordPath, claudeAP
 func startRuntime(ctx, lifetime context.Context, binding bindingState, stateDir, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath string) (managedRuntime, error) {
 	switch binding.Runtime {
 	case "codex":
+		if binding.Binding.Engine == "codex" {
+			return wakerunner.StartCodexLive(ctx, wakerunner.CodexLiveOptions{Thread: binding.Thread})
+		}
 		return wakerunner.StartCodex(ctx, lifetime, binding.Workspace, binding.Thread)
 	case "opencode":
 		password, err := readPrivateCredential(openCodePasswordPath)

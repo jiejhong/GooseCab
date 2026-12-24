@@ -20,7 +20,7 @@ func codexFixture(input ...string) (*Codex, *bytes.Buffer) {
 	}
 	close(ch)
 	var output bytes.Buffer
-	return &Codex{thread: "bound", messages: ch, encoder: json.NewEncoder(&output)}, &output
+	return &Codex{rpcConn: rpcConn{messages: ch, encoder: json.NewEncoder(&output)}, thread: "bound"}, &output
 }
 
 func TestCodexStartsKnownThreadAndUsesTerminalAnswer(t *testing.T) {

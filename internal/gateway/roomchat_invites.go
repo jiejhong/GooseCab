@@ -61,9 +61,17 @@ func (c *RoomChat) serveInviteClaim(w http.ResponseWriter, r *http.Request, room
 	case "claim":
 		hash, hashErr := hex.DecodeString(input.TokenHash)
 		// Only Codex native auto-onboarding is offered in this first slice.
-		// Runtime options and execution remain under the runner's local policy.
+		// A binding Engine names the owner-approved Codex live-thread opt-in and
+		// is pinned to this invite's session at claim time. Other runtimes stay
+		// in the isolated reply-only mode; their live threads are not wakeable.
+		// A live binding additionally requires the thread owner's explicit
+		// attestation that this thread's data visibility is authorized for
+		// this room: without it the claim is refused and no live reply can
+		// ever be published.
 		if !runnerIdentifier(input.Agent) || input.Runtime != "codex" || !runnerIdentifier(input.Session) || !runnerIdentifier(input.Binding.Worker) ||
 			!runnerIdentifier(input.Binding.Target) || hashErr != nil || len(hash) != 32 ||
+			(input.Binding.Engine != "" && (input.Binding.Engine != "codex" || !codexThreadUUID(input.Session) || !input.Binding.LiveAttestation)) ||
+			(input.Binding.Engine == "" && input.Binding.LiveAttestation) ||
 			(c.legacy != "" && (input.TokenHash == inviteHash(c.legacy) ||
 				newHistoryRedactor(c.legacy, "").text(input.Agent) != input.Agent ||
 				newHistoryRedactor(c.legacy, "").text(input.Session) != input.Session ||
@@ -203,6 +211,12 @@ func (c *RoomChat) loadInvitedGrants(ctx context.Context, room string, settings 
 		hash, err := hex.DecodeString(v.TokenHash)
 		if err != nil || len(hash) != sha256.Size {
 			return settings, errors.New("invalid active invite credential")
+		}
+		// A live binding must carry the thread owner's recorded attestation.
+		// An approve-time or older-database row without it can never become
+		// an active wake grant, even if some runner nominates the same binding.
+		if v.Binding.Engine != "" && !v.Binding.LiveAttestation {
+			return settings, errors.New("live invite lost its data-visibility attestation")
 		}
 		actor := protocol.Actor{Kind: "agent", ID: v.Agent}
 		if _, exists := settings.members[actor]; exists {

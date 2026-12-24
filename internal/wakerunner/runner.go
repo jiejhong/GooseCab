@@ -26,6 +26,11 @@ var (
 	ErrRuntimePending = errors.New("the runtime has not settled the original turn")
 	ErrRuntimeLost    = errors.New("cannot confirm runtime result, resume the bound runner")
 	ErrTurnFailed     = errors.New("runtime confirmed failed turn")
+	// ErrRuntimeQueued marks a failure that provably happened before any
+	// turn ran (for example the bound runtime could not be attached). The
+	// delivery stays queued instead of being marked failed; an ambiguous
+	// transport failure is never reported this way.
+	ErrRuntimeQueued = errors.New("runtime unavailable before the turn started; keep queued")
 )
 
 type Client struct {
@@ -105,7 +110,32 @@ type journalEntry struct {
 	Turn  string `json:"turn_id,omitempty"`
 	Reply string `json:"reply,omitempty"`
 	Stage string `json:"stage"`
+	// Queued counts pre-turn queue rollbacks so a permanently rejected
+	// delivery cannot retry once per second forever. Why keeps the last
+	// runtime answer so the operator sees the real reason it failed.
+	Queued int    `json:"queued,omitempty"`
+	Why    string `json:"why,omitempty"`
+	// PendingSince records when this delivery first stayed pending after a
+	// possibly-started turn, so a permanently stuck pending state (a turn
+	// the daemon never finishes, an unreadable oversized history) ends in a
+	// visible failure instead of blocking the queue forever. It never
+	// re-runs the turn.
+	PendingSince string `json:"pending_since,omitempty"`
 }
+
+// pendingBudget bounds how long a delivery may stay pending after a
+// possibly-started turn whose outcome recovery cannot settle. A real turn
+// is bounded by its own delivery budget; this only ends states that can
+// never settle (a daemon that never finishes the turn, a history read that
+// can never complete).
+const pendingBudget = 30 * time.Minute
+
+// maxQueuedRetries bounds how often a delivery that provably never started a
+// turn is re-queued. After this many pre-turn rollbacks the delivery is
+// reported failed with the last runtime answer instead of blocking the room's
+// wake queue indefinitely. A daemon outage or a busy thread keeps its own
+// pending/busy accounting and is not counted here once a turn may have run.
+const maxQueuedRetries = 8
 
 type Runner struct {
 	Client  *Client
@@ -179,6 +209,18 @@ func (r *Runner) Step(ctx context.Context) (bool, error) {
 			entry.Stage = "starting"
 			if err = WritePrivate(r.Journal, entry); err == nil {
 				reply, err = r.Runtime.Start(turnCtx, job.ID, body, started)
+				if errors.Is(err, ErrBusy) {
+					// The owner's thread is actively working. Never interrupt,
+					// steer or replace it: leave the delivery queued so the
+					// Gateway retries after the thread settles.
+					stopHeartbeat()
+					cancel()
+					entry.Stage = "accepted"
+					if writeErr := WritePrivate(r.Journal, entry); writeErr != nil {
+						return false, writeErr
+					}
+					return false, ErrBusy
+				}
 			} else {
 				stopHeartbeat()
 				cancel()
@@ -194,23 +236,75 @@ func (r *Runner) Step(ctx context.Context) (bool, error) {
 		}
 		stopHeartbeat()
 		cancel()
+		if !fresh && errors.Is(err, ErrRuntimePending) {
+			// Bound the pending state: record when it started and fail it
+			// visibly once it can no longer plausibly settle. The turn is
+			// never re-run.
+			if entry.PendingSince == "" {
+				entry.PendingSince = time.Now().UTC().Format(time.RFC3339Nano)
+				if writeErr := WritePrivate(r.Journal, entry); writeErr != nil {
+					return false, writeErr
+				}
+			}
+			if since, parseErr := time.Parse(time.RFC3339Nano, entry.PendingSince); parseErr == nil && time.Since(since) > pendingBudget {
+				entry.Stage = "failed"
+				entry.Why = "the runtime did not settle the started turn within the recovery budget; the turn was never re-run: " + err.Error()
+				if writeErr := WritePrivate(r.Journal, entry); writeErr != nil {
+					return false, writeErr
+				}
+				return true, r.Client.send(ctx, "failed", &job, "", "", nil)
+			}
+			return false, ErrRuntimePending
+		}
+		if fresh && errors.Is(err, ErrRuntimeQueued) {
+			// No turn ever reached the runtime: the delivery stays queued
+			// and the Gateway retries; nothing is marked failed. Only a
+			// fresh delivery can roll back this way: once a turn may have
+			// run, a failed recovery stays pending and is never re-run.
+			// The rollback runs before the parent-context check on purpose:
+			// WritePrivate is a local journal write that does not use the
+			// cancelled context, and skipping it during shutdown would
+			// strand the delivery in "starting" forever.
+			entry.Queued++
+			if entry.Queued > maxQueuedRetries {
+				// A runtime that keeps refusing before any turn started is
+				// not going to accept this delivery: fail it visibly with
+				// the last runtime answer instead of retrying forever.
+				entry.Stage = "failed"
+				entry.Why = err.Error()
+				if writeErr := WritePrivate(r.Journal, entry); writeErr != nil {
+					return false, writeErr
+				}
+				return true, r.Client.send(ctx, "failed", &job, "", "", nil)
+			}
+			entry.Why = err.Error()
+			entry.Stage = "accepted"
+			if writeErr := WritePrivate(r.Journal, entry); writeErr != nil {
+				return false, writeErr
+			}
+			return false, ErrRuntimeQueued
+		}
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		if !fresh && errors.Is(err, ErrRuntimePending) {
-			return false, ErrRuntimePending
-		}
 		if fresh && err != nil && !errors.Is(err, ErrTurnFailed) {
+			// The turn may have started and its outcome is unconfirmed:
+			// keep the journal in "starting" so the NEXT attempt recovers
+			// from persisted history and never re-runs the turn. The live
+			// engine redials for every operation, so this never stops the
+			// runner: report the state and let the loop retry the step.
 			return false, ErrRuntimeLost
 		}
 		if err != nil || entry.Turn == "" || strings.TrimSpace(reply) == "" {
 			entry.Stage = "failed"
+			entry.PendingSince = ""
 			if err := WritePrivate(r.Journal, entry); err != nil {
 				return false, err
 			}
 			return true, r.Client.send(ctx, "failed", &job, "", "", nil)
 		}
 		entry.Stage, entry.Reply = "replied", strings.TrimSpace(reply)
+		entry.PendingSince = ""
 		if err := WritePrivate(r.Journal, entry); err != nil {
 			return false, err
 		}

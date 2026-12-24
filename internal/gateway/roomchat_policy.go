@@ -150,6 +150,7 @@ func newRoomChatPolicy(config RoomChatConfig, legacy string) (*roomChatPolicy, e
 					value, decodeErr := hex.DecodeString(key)
 					if group.kind != "agent" || room.ReadOnly || !room.TrackMentionReceipts ||
 						!runnerIdentifier(run.Worker) || !runnerIdentifier(run.Target) ||
+						run.Engine != "" || run.LiveAttestation ||
 						decodeErr != nil || len(value) != sha256.Size || digests[key] ||
 						key == hex.EncodeToString(reserved.Shared[:]) {
 						return nil, fmt.Errorf("invalid wake runner at room %d entry %d", i+1, j+1)
@@ -221,6 +222,22 @@ func runnerIdentifier(s string) bool {
 	for _, ch := range s {
 		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' ||
 			ch == '-' || ch == '_' || ch == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// codexThreadUUID accepts the canonical UUID spelling used by Codex threads.
+func codexThreadUUID(thread string) bool {
+	if len(thread) != 36 {
+		return false
+	}
+	for i, ch := range thread {
+		switch {
+		case ch == '-' && (i == 8 || i == 13 || i == 18 || i == 23):
+		case ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F':
+		default:
 			return false
 		}
 	}
