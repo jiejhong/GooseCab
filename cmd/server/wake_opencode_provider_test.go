@@ -25,6 +25,7 @@ var openCodeFixtureCases = [2]wakeProcessCase{
 
 type openCodeProviderFixture struct {
 	requests chan wakeProcessRequest
+	cases    []wakeProcessCase // nil selects the legacy two-wake fixture
 	success  atomic.Int32
 	rejected atomic.Int32
 }
@@ -45,15 +46,19 @@ func (f *openCodeProviderFixture) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	cases := f.cases
+	if cases == nil {
+		cases = openCodeFixtureCases[:]
+	}
 	var reply string
-	for _, entry := range openCodeFixtureCases {
-		if strings.HasSuffix(input, "\n"+entry.text) {
+	for _, entry := range cases {
+		if input == entry.text || strings.HasSuffix(input, "\n"+entry.text) {
 			reply = entry.reply
 			break
 		}
 	}
 	flusher, ok := w.(http.Flusher)
-	if reply == "" || !ok || f.success.Add(1) > int32(len(openCodeFixtureCases)) {
+	if reply == "" || !ok || f.success.Add(1) > int32(len(cases)) {
 		f.rejected.Add(1)
 		http.Error(w, "fixture input is unexpected or repeated", http.StatusBadRequest)
 		return

@@ -26,4 +26,4 @@ cd "$(dirname "$0")/.."
 # A set binary selects the opt-in test. A failed sandbox, wrong version, or
 # incomplete turn fails the command. It never falls back to a mock runtime.
 GOOSECAB_TEST_OPENCODE_BIN="$binary" GOTOOLCHAIN=local \
-  go test -mod=readonly ./cmd/server -run '^TestOpenCodeWakeRunnerProcess$' -count=1 -v
+  go test -mod=readonly ./cmd/server -run '^TestOpenCode(WakeRunnerProcess|NativeSessionsThroughGateway)$' -count=1 -v

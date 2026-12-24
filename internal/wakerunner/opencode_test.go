@@ -369,3 +369,149 @@ func TestOpenCodeLiveProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A provider may complete even when the runner loses the admission response.
+// The live adapter treats the response as ambiguous, reads the exact native
+// projection, and never re-submits that input or interrupts the owner's session.
+func TestOpenCodeLiveAmbiguousAdmissionNeverResubmits(t *testing.T) {
+	const session = "ses_native_existing"
+	const key = "0000000000000000000000000000000000000000000000000000000000000432"
+	const password = "synthetic-opencode-password"
+	const assistant = "msg_native_completed"
+	id, prompt := "msg_"+key, wakeMarker(key)+"synthetic native wake"
+	workspace, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	model := openCodeModel{Provider: "example", ID: "reply", Variant: "default"}
+	var mu sync.Mutex
+	var posts, creates, interrupts int
+	active := false
+	allowed := true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "opencode" || pass != password {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+		data := func(v any) { write(map[string]any{"data": v}) }
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/api/info":
+			write(map[string]any{"version": OpenCodeVersion, "urls": []string{"http://" + r.Host}})
+		case "/api/agent/goosecab":
+			rules := []openCodeRule{openCodeDenyAll}
+			if !allowed {
+				rules = append(rules, openCodeRule{Action: "shell", Resource: "*", Effect: "allow"})
+			}
+			data(map[string]any{"id": "goosecab", "mode": "primary", "permissions": rules})
+		case "/api/mcp", "/api/plugin":
+			data([]any{})
+		case "/api/session":
+			if r.Method == http.MethodPost {
+				creates++
+				w.WriteHeader(400)
+				return
+			}
+			data([]any{})
+		case "/api/session/" + session:
+			item := openCodeSession{ID: session, Agent: "goosecab", Model: model, Permissions: []openCodeRule{openCodeDenyAll}}
+			item.Location.Directory = workspace
+			data(item)
+		case "/api/session/active":
+			m := map[string]any{}
+			if active {
+				m[session] = map[string]any{"active": true}
+			}
+			data(m)
+		case "/api/session/" + session + "/inbox":
+			data([]any{})
+		case "/api/session/" + session + "/message/" + id:
+			if posts == 0 {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			data(map[string]any{"id": id, "type": "user", "text": prompt})
+		case "/api/session/" + session + "/prompt":
+			var input map[string]any
+			if json.NewDecoder(r.Body).Decode(&input) != nil || input["id"] != id || input["text"] != prompt || input["delivery"] != "queue" {
+				t.Error("wrong native request")
+			}
+			posts++
+			// Commit before returning an ambiguous failure.
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/api/session/" + session + "/message":
+			data([]any{map[string]any{"id": "msg_idle", "type": "idle", "outcome": "succeeded"},
+				map[string]any{"id": assistant, "type": "assistant", "agent": "goosecab", "model": model, "finish": "stop", "time": map[string]int{"completed": 1}, "content": []map[string]string{{"type": "text", "text": "native committed reply"}}},
+				map[string]any{"id": id, "type": "user", "text": prompt}})
+		case "/api/session/" + session + "/interrupt":
+			interrupts++
+			data(true)
+		case "/api/event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"server.connected\",\"data\":{}}\n\n")
+			w.(http.Flusher).Flush()
+		default:
+			t.Errorf("unexpected API request %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	settings := OpenCodeSettings{Origin: server.URL, Password: password, Workspace: workspace, Agent: "goosecab", Provider: model.Provider, Model: model.ID}
+	engine, err := StartOpenCodeLive(ctx, settings, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	mu.Lock()
+	active = true
+	mu.Unlock()
+	started := func(string) error { t.Error("unexpected native callback"); return nil }
+	if _, err := engine.Start(ctx, key, "synthetic native wake", started); !errors.Is(err, ErrBusy) {
+		t.Fatalf("busy turn not queued: %v", err)
+	}
+	mu.Lock()
+	active = false
+	allowed = false
+	mu.Unlock()
+	if err := engine.Ready(ctx); !errors.Is(err, ErrRuntimePending) {
+		t.Fatalf("unsafe policy still ready: %v", err)
+	}
+	mu.Lock()
+	allowed = true
+	mu.Unlock()
+	if _, err := engine.Start(ctx, key, "synthetic native wake", started); err == nil || errors.Is(err, ErrBusy) || errors.Is(err, ErrRuntimeQueued) || errors.Is(err, ErrTurnFailed) {
+		t.Fatalf("ambiguous admission may cause resubmission or loss: %v", err)
+	}
+	resumed, err := StartOpenCodeLive(ctx, settings, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close()
+	turn, reply, err := resumed.Recover(ctx, key, "")
+	if err != nil || turn != assistant || reply != "native committed reply" {
+		t.Fatalf("idless recovery did not find committed reply: %q %q %v", turn, reply, err)
+	}
+	if _, err := resumed.Start(ctx, key, "synthetic native wake", started); !errors.Is(err, errOpenCodeAlreadyExists) {
+		t.Fatalf("existing key admitted again: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "private-fixture"), []byte("room-visible test only"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := resumed.Ready(ctx); !errors.Is(err, ErrRuntimePending) {
+		t.Fatalf("nonempty workspace still ready: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if creates != 0 || posts != 1 || interrupts != 0 {
+		t.Fatalf("live binding changed native session: create=%d prompt=%d interrupt=%d", creates, posts, interrupts)
+	}
+}

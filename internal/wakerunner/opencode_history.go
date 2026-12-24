@@ -52,6 +52,8 @@ func validOpenCodeMessage(id string) bool {
 	return strings.HasPrefix(id, "msg_") && openCodeID.MatchString(id)
 }
 
+var errOpenCodeAlreadyExists = errors.New("OpenCode input already exists in session history")
+
 func (r *OpenCode) checkIdle(ctx context.Context, messageID string) error {
 	var active struct{ Data map[string]json.RawMessage }
 	if err := r.json(ctx, http.MethodGet, "/api/session/active", nil, &active); err != nil {
@@ -61,7 +63,27 @@ func (r *OpenCode) checkIdle(ctx context.Context, messageID string) error {
 	if err != nil {
 		return err
 	}
-	if active.Data == nil || active.Data[r.session] != nil || len(inbox) != 0 {
+	if active.Data == nil {
+		return errors.New("OpenCode did not report active sessions")
+	}
+	if active.Data[r.session] != nil || len(inbox) != 0 {
+		if r.live {
+			// A prior admission with this delivery's ID must be recovered,
+			// not retried as an unrelated busy owner turn.
+			for _, item := range inbox {
+				if item.ID == messageID {
+					return errOpenCodeAlreadyExists
+				}
+			}
+			_, exists, err := r.projectedMessage(ctx, messageID)
+			if err != nil {
+				return err
+			}
+			if exists {
+				return errOpenCodeAlreadyExists
+			}
+			return ErrBusy
+		}
 		return errors.New("OpenCode session must be idle with an empty inbox before a wake")
 	}
 	_, exists, err := r.projectedMessage(ctx, messageID)
@@ -69,7 +91,7 @@ func (r *OpenCode) checkIdle(ctx context.Context, messageID string) error {
 		return err
 	}
 	if exists {
-		return errors.New("OpenCode input already exists in session history")
+		return errOpenCodeAlreadyExists
 	}
 	return nil
 }
@@ -133,6 +155,11 @@ func (r *OpenCode) recoverProjection(ctx context.Context, messageID, turn string
 			return "", "", ErrRuntimePending
 		}
 		if !exists {
+			if r.live {
+				// Ambiguous admission cannot justify resubmission. Keep
+				// recovery pending until the journal budget is exhausted.
+				return "", "", ErrRuntimePending
+			}
 			return "", "", ErrTurnFailed
 		}
 	}
