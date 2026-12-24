@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jiejhong/GooseCab/internal/protocol"
 	"github.com/jiejhong/GooseCab/internal/store"
 )
@@ -71,6 +72,9 @@ func (c *RoomChat) serveInviteClaim(w http.ResponseWriter, r *http.Request, room
 				validBinding = codexThreadUUID(input.Session)
 			case "opencode":
 				validBinding = strings.HasPrefix(input.Session, "ses_") && len(input.Session) > len("ses_")
+			case "claude":
+				id, err := uuid.Parse(input.Session)
+				validBinding = err == nil && id != uuid.Nil && id.String() == input.Session
 			}
 		}
 		if !runnerIdentifier(input.Agent) || !validBinding || !runnerIdentifier(input.Session) || !runnerIdentifier(input.Binding.Worker) ||

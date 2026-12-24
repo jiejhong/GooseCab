@@ -26,6 +26,10 @@ func TestProtectedOpenCodeNativeInviteBindsApprovedSession(t *testing.T) {
 	testProtectedNativeInvite(t, "opencode", "ses_native_bound_fixture", "ses_other_fixture")
 }
 
+func TestProtectedClaudeNativeInviteBindsApprovedSession(t *testing.T) {
+	testProtectedNativeInvite(t, "claude", liveThreadUUID, "01929c3e-7a2f-7c30-9f6b-5d2b1a0c4e99")
+}
+
 func testProtectedNativeInvite(t *testing.T, runtime, session, otherSession string) {
 	t.Helper()
 	t.Setenv("GOOSECAB_AGENT_TOKEN", fixtureLegacyToken)
@@ -91,7 +95,7 @@ func testProtectedNativeInvite(t *testing.T, runtime, session, otherSession stri
 	badBody := strings.Replace(body, session, "wrong-session", 1)
 	call(http.MethodPost, claim, "", server.URL, badBody, 400)
 	// Only the engine matching the runtime may be nominated.
-	call(http.MethodPost, claim, "", server.URL, strings.Replace(body, `"engine":"`+runtime+`"`, `"engine":"claude"`, 1), 400)
+	call(http.MethodPost, claim, "", server.URL, strings.Replace(body, `"engine":"`+runtime+`"`, `"engine":"muse"`, 1), 400)
 	// A live binding without the thread owner's explicit data-visibility
 	// attestation can never be claimed, even for the right engine and thread.
 	noAttest := strings.Replace(body, `,"live_attestation":true`, "", 1)
