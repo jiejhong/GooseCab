@@ -19,6 +19,15 @@ import (
 const liveThreadUUID = "01929c3e-7a2f-7c30-9f6b-5d2b1a0c4e8f"
 
 func TestProtectedLiveThreadInviteBindsApprovedSession(t *testing.T) {
+	testProtectedNativeInvite(t, "codex", liveThreadUUID, "01929c3e-7a2f-7c30-9f6b-5d2b1a0c4e99")
+}
+
+func TestProtectedOpenCodeNativeInviteBindsApprovedSession(t *testing.T) {
+	testProtectedNativeInvite(t, "opencode", "ses_native_bound_fixture", "ses_other_fixture")
+}
+
+func testProtectedNativeInvite(t *testing.T, runtime, session, otherSession string) {
+	t.Helper()
 	t.Setenv("GOOSECAB_AGENT_TOKEN", fixtureLegacyToken)
 	const room = "live-thread-fixture"
 	path := filepath.Join(t.TempDir(), "gateway.db")
@@ -75,14 +84,14 @@ func TestProtectedLiveThreadInviteBindsApprovedSession(t *testing.T) {
 	}
 	secret := fragment.Get("invite")
 	digest := testInviteHash(candidateToken)
-	liveBinding := protocol.RunnerBinding{Worker: "live-worker", Target: "live-target", Engine: "codex", LiveAttestation: true}
-	body := encode(map[string]any{"action": "claim", "invite": secret, "agent": "live-invited", "runtime": "codex",
-		"binding": liveBinding, "session": liveThreadUUID, "token_sha256": digest})
-	// A non-UUID session can never bind the codex engine, even at claim time.
-	badBody := strings.Replace(body, liveThreadUUID, "wrong-session", 1)
+	liveBinding := protocol.RunnerBinding{Worker: "live-worker", Target: "live-target", Engine: runtime, LiveAttestation: true}
+	body := encode(map[string]any{"action": "claim", "invite": secret, "agent": "live-invited", "runtime": runtime,
+		"binding": liveBinding, "session": session, "token_sha256": digest})
+	// A malformed native ID can never bind the engine, even at claim time.
+	badBody := strings.Replace(body, session, "wrong-session", 1)
 	call(http.MethodPost, claim, "", server.URL, badBody, 400)
 	// Only the engine matching the runtime may be nominated.
-	call(http.MethodPost, claim, "", server.URL, strings.Replace(body, `"engine":"codex"`, `"engine":"claude"`, 1), 400)
+	call(http.MethodPost, claim, "", server.URL, strings.Replace(body, `"engine":"`+runtime+`"`, `"engine":"claude"`, 1), 400)
 	// A live binding without the thread owner's explicit data-visibility
 	// attestation can never be claimed, even for the right engine and thread.
 	noAttest := strings.Replace(body, `,"live_attestation":true`, "", 1)
@@ -91,26 +100,26 @@ func TestProtectedLiveThreadInviteBindsApprovedSession(t *testing.T) {
 	}
 	call(http.MethodPost, claim, "", server.URL, noAttest, 400)
 	// Attestation alone without an engine is not a valid binding either.
-	noEngine := strings.Replace(body, `"engine":"codex",`, "", 1)
+	noEngine := strings.Replace(body, `"engine":"`+runtime+`",`, "", 1)
 	if noEngine == body {
 		t.Fatal("claim body does not carry the engine")
 	}
 	call(http.MethodPost, claim, "", server.URL, noEngine, 400)
 	call(http.MethodPost, claim, "", "", body, 200)
-	call(http.MethodPost, claim, "", "", strings.Replace(body, liveThreadUUID, "01929c3e-7a2f-7c30-9f6b-5d2b1a0c4e99", 1), 409)
+	call(http.MethodPost, claim, "", "", strings.Replace(body, session, otherSession, 1), 409)
 	approve := encode(map[string]string{"action": "approve", "id": invite.ID})
 	call(http.MethodPost, manage, auth, server.URL, approve, 204)
 	client, err := wakerunner.NewClient(server.Client(), server.URL, room, "live-invited", candidateToken, "local-process", liveBinding)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.BindInvitedSession(liveThreadUUID)
-	register := encode(protocol.RunnerRequest{Action: "register", Agent: "live-invited", Owner: "local-process", Session: liveThreadUUID, Binding: liveBinding})
+	client.BindInvitedSession(session)
+	register := encode(protocol.RunnerRequest{Action: "register", Agent: "live-invited", Owner: "local-process", Session: session, Binding: liveBinding})
 	if code := rawRunnerStatus(t, server, runnerPath, candidateToken, register); code != http.StatusNoContent {
 		t.Fatalf("approved live binding rejected: HTTP %d", code)
 	}
 	// An unapproved session can never substitute the approved native thread.
-	wrong := strings.Replace(register, liveThreadUUID, "01929c3e-7a2f-7c30-9f6b-5d2b1a0c4e99", 1)
+	wrong := strings.Replace(register, session, otherSession, 1)
 	if code := rawRunnerStatus(t, server, runnerPath, candidateToken, wrong); code != http.StatusForbidden {
 		t.Fatalf("wrong live session accepted: HTTP %d", code)
 	}

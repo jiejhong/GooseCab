@@ -56,7 +56,7 @@ func run() error {
 	flag.StringVar(&binding.MuseBinary, "muse-binary", "", "absolute path to the pinned native Muse Code executable")
 	flag.StringVar(&binding.MuseModel, "muse-model", "", "exact model ID authorized for the Muse Code runner")
 	flag.StringVar(&museAPIKeyPath, "muse-api-key-file", "", "private Muse provider credential file")
-	flag.StringVar(&binding.Binding.Engine, "live-engine", "", "opt in to the owner-approved live thread; only the codex engine is wakeable in this release")
+	flag.StringVar(&binding.Binding.Engine, "live-engine", "", "opt in to the owner-approved live thread; codex or opencode native session")
 	flag.StringVar(&liveThread, "live-thread", "", "exact native session ID of the owner-approved live thread required by live-engine")
 	flag.BoolVar(&liveAttest, "live-attest", false, "explicitly attest that this native thread holds no data beyond what the room may see; required together with live-engine and recorded with the invite claim")
 	flag.StringVar(&binding.Origin, "gateway", "", "Gateway HTTPS origin")
@@ -66,12 +66,12 @@ func run() error {
 	flag.StringVar(&binding.Binding.Target, "target", "", "configured logical target")
 	flag.StringVar(&binding.Workspace, "workspace", "", "empty dedicated runtime working directory")
 	flag.StringVar(&stateDir, "state", "", "private durable runner state directory")
-	flag.StringVar(&invitePath, "invite-file", "", "private one-time Codex invitation URL file")
+	flag.StringVar(&invitePath, "invite-file", "", "private one-time runner invitation URL file")
 	flag.StringVar(&tokenPath, "token-file", "", "private runner credential file")
 	flag.Parse()
 	if invitePath != "" {
-		if probe || binding.Runtime != "codex" || !filepath.IsAbs(invitePath) || !filepath.IsAbs(stateDir) {
-			return errors.New("invite-file requires a private absolute path, Codex runtime and a dedicated state directory")
+		if probe || (binding.Runtime != "codex" && !(binding.Runtime == "opencode" && binding.Binding.Engine == "opencode")) || !filepath.IsAbs(invitePath) || !filepath.IsAbs(stateDir) {
+			return errors.New("invite-file requires a private absolute path, Codex or native OpenCode runtime and a dedicated state directory")
 		}
 		candidatePath := filepath.Join(stateDir, "invite-token")
 		if tokenPath != "" && tokenPath != candidatePath {
@@ -85,15 +85,15 @@ func run() error {
 	if binding.Binding.Engine != "" && (binding.Binding.Engine != binding.Runtime || (binding.Runtime != "codex" && binding.Runtime != "opencode")) {
 		return errors.New("live-engine requires the matching codex or opencode runtime; Claude and Muse live threads are not yet wakeable")
 	}
-	if binding.Binding.Engine != "" && binding.Runtime != "codex" {
-		return errors.New("only the Codex live thread is wakeable in this release; OpenCode, Claude and Muse stay isolated and reply-only")
-	}
 	if (liveThread != "") != (binding.Binding.Engine != "") {
 		return errors.New("live-thread must be supplied together with live-engine")
 	}
 	if binding.Binding.Engine != "" {
 		if binding.Runtime == "codex" && !wakerunner.CodexThreadUUID(liveThread) {
 			return errors.New("live-thread requires the exact native Codex thread UUID")
+		}
+		if binding.Runtime == "opencode" && !wakerunner.ValidOpenCodeSession(liveThread) {
+			return errors.New("live-thread requires the exact native OpenCode session ID")
 		}
 	}
 	// The live engine may never run without the thread owner's explicit
@@ -246,7 +246,7 @@ func run() error {
 	if binding.Binding.Engine != "" && runtime.ThreadID() != binding.Thread {
 		return errors.New("the engine bound a different session than the owner-approved live thread")
 	}
-	if binding.Runtime == "codex" && tokenPath == filepath.Join(stateDir, "invite-token") {
+	if binding.Binding.Engine != "" || (binding.Runtime == "codex" && tokenPath == filepath.Join(stateDir, "invite-token")) {
 		client.BindInvitedSession(binding.Thread)
 	}
 	if invitePath != "" {
@@ -255,7 +255,7 @@ func run() error {
 			return err
 		}
 		inviteCtx, inviteCancel := context.WithTimeout(ctx, 65*time.Minute)
-		err = wakerunner.AwaitCodexInvite(inviteCtx, nil, link, binding.Origin, binding.Room, binding.Agent, token, binding.Thread, binding.Binding, func() {
+		err = wakerunner.AwaitRuntimeInvite(inviteCtx, nil, link, binding.Origin, binding.Room, binding.Agent, token, binding.Thread, binding.Runtime, binding.Binding, func() {
 			fmt.Fprintln(os.Stderr, "Invitation claimed; waiting for room owner approval.")
 		})
 		inviteCancel()
@@ -363,10 +363,14 @@ func startRuntime(ctx, lifetime context.Context, binding bindingState, stateDir,
 		if err != nil {
 			return nil, err
 		}
-		return wakerunner.StartOpenCode(ctx, wakerunner.OpenCodeSettings{
+		settings := wakerunner.OpenCodeSettings{
 			Origin: binding.OpenCodeOrigin, Workspace: binding.Workspace, Agent: binding.OpenCodeAgent,
 			Provider: binding.OpenCodeProvider, Model: binding.OpenCodeModel, Password: password,
-		}, binding.Thread)
+		}
+		if binding.Binding.Engine == "opencode" {
+			return wakerunner.StartOpenCodeLive(ctx, settings, binding.Thread)
+		}
+		return wakerunner.StartOpenCode(ctx, settings, binding.Thread)
 	case "claude":
 		apiKey, err := readPrivateCredential(claudeAPIKeyPath)
 		if err != nil {
