@@ -27,7 +27,7 @@ type bindingState struct {
 	Binding                                                                 protocol.RunnerBinding
 	Runtime, OpenCodeOrigin, OpenCodeAgent, OpenCodeProvider, OpenCodeModel string
 	ClaudeSDKPrefix, ClaudeBridgeScript, ClaudeModel, ClaudeChannelState    string
-	MuseBinary, MuseModel                                                   string
+	MuseBinary, MuseModel, MuseDesktopState                                 string
 }
 
 func main() {
@@ -42,7 +42,7 @@ func run() error {
 	var stateDir, tokenPath, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath, invitePath, liveThread string
 	var probe bool
 	var liveAttest bool
-	flag.StringVar(&binding.Runtime, "runtime", "codex", "reply runtime (codex, opencode, claude or muse)")
+	flag.StringVar(&binding.Runtime, "runtime", "codex", "reply runtime (codex, opencode, claude, muse or experimental muse-desktop)")
 	flag.BoolVar(&probe, "probe", false, "check a fresh local runtime session without contacting the Gateway or a hosted model")
 	flag.StringVar(&binding.OpenCodeOrigin, "opencode-origin", "", "isolated OpenCode HTTP loopback origin")
 	flag.StringVar(&binding.OpenCodeAgent, "opencode-agent", "", "deny-all OpenCode primary Agent")
@@ -54,12 +54,13 @@ func run() error {
 	flag.StringVar(&binding.ClaudeBridgeScript, "claude-bridge-script", "", "absolute path to the installed GooseCab Claude bridge")
 	flag.StringVar(&binding.ClaudeModel, "claude-model", "", "exact model ID authorized for the Claude runner")
 	flag.StringVar(&claudeAPIKeyPath, "claude-api-key-file", "", "private Claude provider credential file")
+	flag.StringVar(&binding.MuseDesktopState, "muse-desktop-state", "", "private operator-mediated synthetic Muse side-chat state directory")
 	flag.StringVar(&binding.MuseBinary, "muse-binary", "", "absolute path to the pinned native Muse Code executable")
 	flag.StringVar(&binding.MuseModel, "muse-model", "", "exact model ID authorized for the Muse Code runner")
 	flag.StringVar(&museAPIKeyPath, "muse-api-key-file", "", "private Muse provider credential file")
-	flag.StringVar(&binding.Binding.Engine, "live-engine", "", "opt in to the owner-approved live thread: Codex, OpenCode, or manually reviewed Claude Channel")
-	flag.StringVar(&liveThread, "live-thread", "", "exact native session ID of the owner-approved live thread required by live-engine")
-	flag.BoolVar(&liveAttest, "live-attest", false, "explicitly attest that this native thread holds no data beyond what the room may see; required together with live-engine and recorded with the invite claim")
+	flag.StringVar(&binding.Binding.Engine, "live-engine", "", "opt in to owner-approved live thread or operator-mediated synthetic Muse desktop marker")
+	flag.StringVar(&liveThread, "live-thread", "", "exact native session ID, or explicitly non-native Muse desktop marker")
+	flag.BoolVar(&liveAttest, "live-attest", false, "explicitly attest dedicated room-visible live thread or Muse desktop synthetic test chat; recorded with invite claim")
 	flag.StringVar(&binding.Origin, "gateway", "", "Gateway HTTPS origin")
 	flag.StringVar(&binding.Room, "room", "", "authorized room")
 	flag.StringVar(&binding.Agent, "agent", "", "authorized recipient")
@@ -72,7 +73,7 @@ func run() error {
 	flag.Parse()
 	if invitePath != "" {
 		if probe || !invitationRuntimeAllowed(binding.Runtime, binding.Binding.Engine) || !filepath.IsAbs(invitePath) || !filepath.IsAbs(stateDir) {
-			return errors.New("invite-file requires a private absolute path, Codex or matching native OpenCode/Claude runtime and a dedicated state directory")
+			return errors.New("invite-file requires a private absolute path, permitted matching runtime and a dedicated state directory")
 		}
 		candidatePath := filepath.Join(stateDir, "invite-token")
 		if tokenPath != "" && tokenPath != candidatePath {
@@ -96,6 +97,18 @@ func run() error {
 	if os.Geteuid() == 0 || !filepath.IsAbs(binding.Workspace) ||
 		(!probe && (binding.Agent == "" || !filepath.IsAbs(stateDir) || !filepath.IsAbs(tokenPath))) {
 		return errors.New("run as a dedicated unprivileged user with explicit workspace and runner binding paths")
+	}
+	if binding.Runtime == "muse-desktop" {
+		for _, p := range []string{binding.Workspace, stateDir} {
+			if p == "" {
+				continue
+			}
+			a, ea := filepath.EvalSymlinks(binding.MuseDesktopState)
+			b, eb := filepath.EvalSymlinks(p)
+			if ea != nil || eb != nil || a == b || strings.HasPrefix(a, b+string(os.PathSeparator)) || strings.HasPrefix(b, a+string(os.PathSeparator)) {
+				return errors.New("muse-desktop review state must be separate from workspace and runner state")
+			}
+		}
 	}
 	paths := []string{binding.Workspace}
 	if !probe {
@@ -152,7 +165,9 @@ func run() error {
 			return err
 		}
 		defer runtime.Close()
-		if binding.Binding.Engine != "" {
+		if binding.Runtime == "muse-desktop" {
+			fmt.Printf("muse-desktop: operator marker %s paired (NOT native ID); no desktop/model/Gateway contacted\n", binding.Thread)
+		} else if binding.Binding.Engine != "" {
 			fmt.Printf("%s: live thread %s bound and verified; no Gateway or hosted model contacted\n", binding.Runtime, binding.Thread)
 		} else {
 			fmt.Printf("%s: isolated session, reply-only policy and transport verified; no Gateway or hosted model contacted\n", binding.Runtime)
@@ -303,13 +318,13 @@ type managedRuntime interface {
 // nominate their matching native engine with a pre-approved session.
 func invitationRuntimeAllowed(runtime, engine string) bool {
 	return runtime == "codex" && (engine == "" || engine == "codex") ||
-		(runtime == "opencode" || runtime == "claude") && runtime == engine
+		(runtime == "opencode" || runtime == "claude" || runtime == "muse-desktop") && runtime == engine
 }
 
 func validateLiveRuntimeOptions(binding bindingState, thread string, attest bool) error {
 	engine := binding.Binding.Engine
 	if engine != "" && (engine != binding.Runtime || !invitationRuntimeAllowed(binding.Runtime, engine)) {
-		return errors.New("live-engine requires matching codex, opencode or claude runtime")
+		return errors.New("live-engine requires matching codex, opencode, claude or muse-desktop runtime")
 	}
 	if (thread != "") != (engine != "") {
 		return errors.New("live-thread must be supplied together with live-engine")
@@ -329,6 +344,10 @@ func validateLiveRuntimeOptions(binding bindingState, thread string, attest bool
 		if !wakerunner.ClaudeThreadUUID(thread) {
 			return errors.New("live-thread requires the exact native Claude session UUID")
 		}
+	case "muse-desktop":
+		if !protocol.ValidMuseDesktopMarker(thread) {
+			return errors.New("muse-desktop requires marker (not native session ID)")
+		}
 	case "opencode":
 		if !wakerunner.ValidOpenCodeSession(thread) {
 			return errors.New("live-thread requires the exact native OpenCode session ID")
@@ -346,7 +365,7 @@ func validateLiveRuntimeOptions(binding bindingState, thread string, attest bool
 
 func validateRuntimeOptions(binding bindingState, openCodePasswordPath, claudeAPIKeyPath, museAPIKeyPath string) error {
 	switch binding.Runtime {
-	case "codex", "opencode", "claude", "muse":
+	case "codex", "opencode", "claude", "muse", "muse-desktop":
 	default:
 		return errors.New("unknown reply runtime")
 	}
@@ -370,6 +389,13 @@ func validateRuntimeOptions(binding bindingState, openCodePasswordPath, claudeAP
 		!filepath.IsAbs(binding.ClaudeBridgeScript) || !filepath.IsAbs(claudeAPIKeyPath) ||
 		strings.TrimSpace(binding.ClaudeModel) == "" || strings.TrimSpace(binding.ClaudeModel) != binding.ClaudeModel) {
 		return errors.New("Claude runtime requires absolute SDK, bridge and key-file paths and an explicit model")
+	}
+	if binding.Runtime == "muse-desktop" {
+		if binding.Binding.Engine != "muse-desktop" || !filepath.IsAbs(binding.MuseDesktopState) {
+			return errors.New("muse-desktop requires explicit marker engine and private review directory")
+		}
+	} else if binding.MuseDesktopState != "" {
+		return errors.New("muse-desktop-state requires muse-desktop runtime")
 	}
 	if binding.Runtime != "muse" && (binding.MuseBinary != "" || binding.MuseModel != "" || museAPIKeyPath != "") {
 		return errors.New("Muse flags require the Muse runtime")
@@ -417,6 +443,8 @@ func startRuntime(ctx, lifetime context.Context, binding bindingState, stateDir,
 			Workspace: binding.Workspace, State: stateDir, SDKPrefix: binding.ClaudeSDKPrefix,
 			BridgeScript: binding.ClaudeBridgeScript, Model: binding.ClaudeModel, APIKey: apiKey,
 		}, binding.Thread)
+	case "muse-desktop":
+		return wakerunner.StartMuseDesktop(ctx, binding.MuseDesktopState, binding.Thread, binding.Agent, binding.Origin, binding.Room)
 	case "muse":
 		apiKey, err := readPrivateCredential(museAPIKeyPath)
 		if err != nil {

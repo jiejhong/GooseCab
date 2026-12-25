@@ -17,7 +17,8 @@ type WakeStatus struct {
 type RunnerBinding struct {
 	Worker string `json:"worker"`
 	Target string `json:"target"`
-	// Engine, when set, pins this binding to one owner-approved live thread.
+	// Engine, when set, pins this binding to one owner-approved live thread,
+	// or to a distinct synthetic operator marker for muse-desktop (not a native ID).
 	// Empty keeps the legacy isolated reply-only mode. The engine value must
 	// match the runtime the runner registers with and the thread must match
 	// the invite's approved session exactly.

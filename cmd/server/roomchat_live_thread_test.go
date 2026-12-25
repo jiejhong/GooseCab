@@ -26,6 +26,10 @@ func TestProtectedOpenCodeNativeInviteBindsApprovedSession(t *testing.T) {
 	testProtectedNativeInvite(t, "opencode", "ses_native_bound_fixture", "ses_other_fixture")
 }
 
+func TestProtectedMuseDesktopMarkerInviteBindsApprovedMarker(t *testing.T) {
+	testProtectedNativeInvite(t, "muse-desktop", "muse_marker_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "muse_marker_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+}
+
 func TestProtectedClaudeNativeInviteBindsApprovedSession(t *testing.T) {
 	testProtectedNativeInvite(t, "claude", liveThreadUUID, "01929c3e-7a2f-7c30-9f6b-5d2b1a0c4e99")
 }

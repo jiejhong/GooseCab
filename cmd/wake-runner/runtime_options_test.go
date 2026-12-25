@@ -42,6 +42,9 @@ func TestRuntimeOptionsDoNotFallBackToAnotherRuntime(t *testing.T) {
 		{name: "require an explicit model", binding: unpinned, claudeKey: "/tmp/claude-key", want: "explicit model"},
 		{name: "reject relative key path", binding: claude, claudeKey: "claude-key", want: "absolute SDK"},
 		{name: "Muse", binding: muse, museKey: "/tmp/muse-key"},
+		{name: "Muse Desktop requires review state", binding: bindingState{Runtime: "muse-desktop", Binding: protocol.RunnerBinding{Engine: "muse-desktop"}}, want: "private review directory"},
+		{name: "Muse Desktop", binding: bindingState{Runtime: "muse-desktop", Binding: protocol.RunnerBinding{Engine: "muse-desktop"}, MuseDesktopState: "/tmp/muse-review"}},
+		{name: "Muse Desktop refuses credentials", binding: bindingState{Runtime: "muse-desktop", Binding: protocol.RunnerBinding{Engine: "muse-desktop"}, MuseDesktopState: "/tmp/muse-review"}, museKey: "/tmp/muse-key", want: "Muse flags require"},
 		{name: "reject Muse options for Codex", binding: museOnCodex, want: "Muse flags require"},
 		{name: "require Muse credential", binding: muse, want: "absolute binary"},
 	} {
@@ -96,6 +99,8 @@ func TestIntegratedLiveRuntimeOptions(t *testing.T) {
 		{name: "Codex live", runtime: "codex", engine: "codex", session: nativeUUID, attest: true, invite: true, valid: true},
 		{name: "OpenCode live", runtime: "opencode", engine: "opencode", session: "ses_native-fixture", attest: true, invite: true, valid: true},
 		{name: "Claude live", runtime: "claude", engine: "claude", session: nativeUUID, attest: true, invite: true, valid: true},
+		{name: "Muse Desktop synthetic marker", runtime: "muse-desktop", engine: "muse-desktop", session: "muse_marker_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", attest: true, invite: true, valid: true},
+		{name: "Muse Desktop denies native UUID", runtime: "muse-desktop", engine: "muse-desktop", session: nativeUUID, attest: true, invite: true},
 		{name: "Muse unsupported live", runtime: "muse", engine: "muse", session: "native-fixture", attest: true},
 		{name: "mismatched engine", runtime: "opencode", engine: "claude", session: nativeUUID, attest: true},
 		{name: "Codex needs attestation", runtime: "codex", engine: "codex", session: nativeUUID, invite: true},

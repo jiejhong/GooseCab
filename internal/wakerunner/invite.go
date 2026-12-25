@@ -22,8 +22,8 @@ func AwaitCodexInvite(ctx context.Context, client *http.Client, link, origin, ro
 	return AwaitRuntimeInvite(ctx, client, link, origin, room, agent, token, session, "codex", binding, pending)
 }
 
-// AwaitRuntimeInvite nominates the actual native runtime and session; the
-// Gateway's approved response must match them exactly.
+// AwaitRuntimeInvite nominates an explicit runtime and session (or the
+// synthetic marker for muse-desktop); the approved response must match exactly.
 func AwaitRuntimeInvite(ctx context.Context, client *http.Client, link, origin, room, agent, token, session, runtime string, binding protocol.RunnerBinding, pending func()) error {
 	base, err := url.Parse(origin)
 	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil || base.EscapedPath() != "" ||

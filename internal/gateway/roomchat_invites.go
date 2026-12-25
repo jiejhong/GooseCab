@@ -68,6 +68,8 @@ func (c *RoomChat) serveInviteClaim(w http.ResponseWriter, r *http.Request, room
 		validBinding := input.Runtime == "codex" && input.Binding.Engine == "" && !input.Binding.LiveAttestation
 		if input.Binding.LiveAttestation && input.Binding.Engine == input.Runtime {
 			switch input.Runtime {
+			case "muse-desktop":
+				validBinding = protocol.ValidMuseDesktopMarker(input.Session)
 			case "codex":
 				validBinding = codexThreadUUID(input.Session)
 			case "opencode":
