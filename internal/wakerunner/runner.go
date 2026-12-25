@@ -97,8 +97,9 @@ func (c *Client) send(ctx context.Context, action string, job *protocol.RunnerJo
 	}
 }
 
-// Runtime is a locally selected, isolated, reply-only adapter. Start must
-// report the real turn ID and Recover must never start another turn.
+// Runtime is a locally selected, reply-only adapter. Native transports
+// identify their actual turn; operator-mediated modes explicitly use a local
+// correlation receipt (not a native turn ID). Recover never starts another turn.
 type Runtime interface {
 	Ready(ctx context.Context) error
 	Start(ctx context.Context, key, text string, started func(string) error) (string, error)
