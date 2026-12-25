@@ -17,6 +17,20 @@ type WakeStatus struct {
 type RunnerBinding struct {
 	Worker string `json:"worker"`
 	Target string `json:"target"`
+	// Engine, when set, pins this binding to one owner-approved live thread.
+	// Empty keeps the legacy isolated reply-only mode. The engine value must
+	// match the runtime the runner registers with and the thread must match
+	// the invite's approved session exactly.
+	Engine string `json:"engine,omitempty"`
+	// LiveAttestation is the thread owner's explicit, recorded confirmation
+	// that THIS native thread's data visibility is authorized for THIS room.
+	// It is required whenever Engine is set: without it the binding is
+	// rejected at claim time and no live reply can ever be published. It is
+	// an attestation, not a technical enforcement: the runner cannot
+	// constrain MCP servers, plugins or accumulated thread context, so the
+	// owner must only attest threads that genuinely hold no private data
+	// beyond what the room may see.
+	LiveAttestation bool `json:"live_attestation,omitempty"`
 }
 
 type RunnerRequest struct {

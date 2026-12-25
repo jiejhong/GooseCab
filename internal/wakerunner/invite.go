@@ -19,6 +19,12 @@ import (
 // named room owner approves. The raw credential never appears in the invitation
 // request, and redirects cannot move the invite or digest to another host.
 func AwaitCodexInvite(ctx context.Context, client *http.Client, link, origin, room, agent, token, session string, binding protocol.RunnerBinding, pending func()) error {
+	return AwaitRuntimeInvite(ctx, client, link, origin, room, agent, token, session, "codex", binding, pending)
+}
+
+// AwaitRuntimeInvite nominates the actual native runtime and session; the
+// Gateway's approved response must match them exactly.
+func AwaitRuntimeInvite(ctx context.Context, client *http.Client, link, origin, room, agent, token, session, runtime string, binding protocol.RunnerBinding, pending func()) error {
 	base, err := url.Parse(origin)
 	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil || base.EscapedPath() != "" ||
 		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" || base.String() != origin || len(token) < 32 {
@@ -33,7 +39,7 @@ func AwaitCodexInvite(ctx context.Context, client *http.Client, link, origin, ro
 		return errors.New("invite URL is not for the configured room")
 	}
 	sum := sha256.Sum256([]byte(token))
-	raw, err := json.Marshal(map[string]any{"action": "claim", "invite": query.Get("invite"), "agent": agent, "runtime": "codex",
+	raw, err := json.Marshal(map[string]any{"action": "claim", "invite": query.Get("invite"), "agent": agent, "runtime": runtime,
 		"binding": binding, "session": session, "token_sha256": hex.EncodeToString(sum[:])})
 	if err != nil {
 		return err
@@ -75,7 +81,7 @@ func AwaitCodexInvite(ctx context.Context, client *http.Client, link, origin, ro
 			_ = res.Body.Close()
 			if status == http.StatusOK {
 				v := result.Invite
-				if result.Room != room || result.Scope != "wake_reply" || v.Agent != agent || v.Runtime != "codex" || v.Session != session || v.Binding != binding {
+				if result.Room != room || result.Scope != "wake_reply" || v.Agent != agent || v.Runtime != runtime || v.Session != session || v.Binding != binding {
 					return ErrDenied
 				}
 				switch v.State {

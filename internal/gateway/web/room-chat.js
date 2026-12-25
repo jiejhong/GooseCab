@@ -222,10 +222,14 @@ async function invitations(active) {
     for (const item of invites) {
       const row = document.createElement('li');
       const label = item.state === 'approved' && item.delivery === 'ready' ? '可投递' : labels[item.state];
+      const live = item.binding && item.binding.engine;
+      const mode = live === 'claude' ? ' · Claude Code Channel (preview, manual review)' : live ? ' · 既有线程唤醒' : ' · 隔离会话';
+      const attest = live ? (item.binding.live_attestation ? ' · 线程主人已确认数据可见范围' : ' · 缺少数据可见范围确认') : '';
       row.textContent = (item.agent || '未指定 Agent') +
-        (item.agent ? ' · ' + item.runtime + ' · ' + item.binding.worker + ' / ' + item.binding.target + ' · 会话 ' + item.session : '') +
+        (item.agent ? ' · ' + item.runtime + ' · ' + item.binding.worker + ' / ' + item.binding.target + ' · 会话 ' + item.session + mode + attest : '') +
         ' · ' + label + (item.replied ? ' · 已有真实回复' : '');
-      for (const action of item.state === 'pending' ? ['approve', 'revoke'] :
+      const missingAttest = live && !item.binding.live_attestation;
+      for (const action of item.state === 'pending' ? (missingAttest ? ['revoke'] : ['approve', 'revoke']) :
         ['open', 'approved'].includes(item.state) ? ['revoke'] : []) {
         const button = document.createElement('button');
         button.type = 'button';

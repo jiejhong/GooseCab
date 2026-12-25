@@ -10,8 +10,10 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jiejhong/GooseCab/internal/protocol"
 	"github.com/jiejhong/GooseCab/internal/store"
 )
@@ -60,9 +62,22 @@ func (c *RoomChat) serveInviteClaim(w http.ResponseWriter, r *http.Request, room
 		v, err = c.ws.Store.PreviewRoomInvite(ctx, room, inviteHash(input.Invite), now)
 	case "claim":
 		hash, hashErr := hex.DecodeString(input.TokenHash)
-		// Only Codex native auto-onboarding is offered in this first slice.
-		// Runtime options and execution remain under the runner's local policy.
-		if !runnerIdentifier(input.Agent) || input.Runtime != "codex" || !runnerIdentifier(input.Session) || !runnerIdentifier(input.Binding.Worker) ||
+		// Legacy native auto-onboarding remains Codex-only. Live bindings
+		// accept only the matching, explicitly supported runtime/session
+		// syntax, with native data visibility attested at claim time.
+		validBinding := input.Runtime == "codex" && input.Binding.Engine == "" && !input.Binding.LiveAttestation
+		if input.Binding.LiveAttestation && input.Binding.Engine == input.Runtime {
+			switch input.Runtime {
+			case "codex":
+				validBinding = codexThreadUUID(input.Session)
+			case "opencode":
+				validBinding = strings.HasPrefix(input.Session, "ses_") && len(input.Session) > len("ses_")
+			case "claude":
+				id, err := uuid.Parse(input.Session)
+				validBinding = err == nil && id != uuid.Nil && id.String() == input.Session
+			}
+		}
+		if !runnerIdentifier(input.Agent) || !validBinding || !runnerIdentifier(input.Session) || !runnerIdentifier(input.Binding.Worker) ||
 			!runnerIdentifier(input.Binding.Target) || hashErr != nil || len(hash) != 32 ||
 			(c.legacy != "" && (input.TokenHash == inviteHash(c.legacy) ||
 				newHistoryRedactor(c.legacy, "").text(input.Agent) != input.Agent ||
@@ -203,6 +218,12 @@ func (c *RoomChat) loadInvitedGrants(ctx context.Context, room string, settings 
 		hash, err := hex.DecodeString(v.TokenHash)
 		if err != nil || len(hash) != sha256.Size {
 			return settings, errors.New("invalid active invite credential")
+		}
+		// A live binding must carry the thread owner's recorded attestation.
+		// An approve-time or older-database row without it can never become
+		// an active wake grant, even if some runner nominates the same binding.
+		if v.Binding.Engine != "" && !v.Binding.LiveAttestation {
+			return settings, errors.New("live invite lost its data-visibility attestation")
 		}
 		actor := protocol.Actor{Kind: "agent", ID: v.Agent}
 		if _, exists := settings.members[actor]; exists {

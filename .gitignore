@@ -1,0 +1,5 @@
+
+
+# Local build artifacts and vendor reference dumps (never commit)
+/livedaemon-probe
+/docs/appserver-ts/

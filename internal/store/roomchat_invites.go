@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jiejhong/GooseCab/internal/protocol"
@@ -25,10 +26,10 @@ type RoomInvite struct {
 	Replied        bool                   `json:"replied,omitempty"`
 }
 
-const inviteCols = "id,expires,grant_expires,state,agent,runtime,session,worker,target,token_hash"
+const inviteCols = "id,expires,grant_expires,state,agent,runtime,session,worker,target,engine,live_attestation,token_hash"
 
 func scanInvite(r interface{ Scan(...any) error }) (v RoomInvite, err error) {
-	err = r.Scan(&v.ID, &v.ExpiresAt, &v.GrantExpiresAt, &v.State, &v.Agent, &v.Runtime, &v.Session, &v.Binding.Worker, &v.Binding.Target, &v.TokenHash)
+	err = r.Scan(&v.ID, &v.ExpiresAt, &v.GrantExpiresAt, &v.State, &v.Agent, &v.Runtime, &v.Session, &v.Binding.Worker, &v.Binding.Target, &v.Binding.Engine, &v.Binding.LiveAttestation, &v.TokenHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrInviteState
 	}
@@ -46,6 +47,22 @@ func (s *Store) EnableRoomInvites(ctx context.Context) error {
 	CREATE UNIQUE INDEX IF NOT EXISTS room_invites_active_actor ON room_invites(room,agent)
 		WHERE agent<>'';
 	CREATE UNIQUE INDEX IF NOT EXISTS room_invites_token ON room_invites(token_hash) WHERE token_hash<>'';`)
+	if err != nil {
+		return err
+	}
+	// Existing databases predate the live-thread engine pin. The column is
+	// added idempotently so approved legacy invites keep their binding.
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE room_invites ADD COLUMN engine TEXT NOT NULL DEFAULT ''`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	// The live-attestation column records the thread owner's explicit
+	// confirmation that this thread's data visibility is authorized for this
+	// room. It is added idempotently alongside engine.
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE room_invites ADD COLUMN live_attestation INTEGER NOT NULL DEFAULT 0`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
 	return err
 }
 
@@ -69,16 +86,24 @@ func (s *Store) ClaimRoomInvite(ctx context.Context, room, digest string, in Roo
 		return RoomInvite{}, err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `UPDATE OR IGNORE room_invites SET state='pending',agent=?,runtime=?,session=?,worker=?,target=?,token_hash=?
-		WHERE room=? AND invite_hash=? AND state='open' AND expires>?`,
-		in.Agent, in.Runtime, in.Session, in.Binding.Worker, in.Binding.Target, in.TokenHash, room, digest, now.Unix())
+	attestation := 0
+	if in.Binding.LiveAttestation {
+		attestation = 1
+	}
+	// A live engine pin requires the thread owner's attestation: the UPDATE
+	// only ever stores a consistent nomination, so an inconsistent row can
+	// never reach the pending state even through a direct store call.
+	_, err = tx.ExecContext(ctx, `UPDATE OR IGNORE room_invites SET state='pending',agent=?,runtime=?,session=?,worker=?,target=?,engine=?,live_attestation=?,token_hash=?
+		WHERE room=? AND invite_hash=? AND state='open' AND expires>? AND (?='' OR ?=1)`,
+		in.Agent, in.Runtime, in.Session, in.Binding.Worker, in.Binding.Target, in.Binding.Engine, attestation, in.TokenHash, room, digest, now.Unix(),
+		in.Binding.Engine, attestation)
 	if err != nil {
 		return RoomInvite{}, err
 	}
 	v, err := scanInvite(tx.QueryRowContext(ctx, "SELECT "+inviteCols+` FROM room_invites WHERE room=? AND invite_hash=? AND token_hash=?
-		AND agent=? AND runtime=? AND session=? AND worker=? AND target=? AND
+		AND agent=? AND runtime=? AND session=? AND worker=? AND target=? AND engine=? AND live_attestation=? AND
 		((state='pending' AND expires>?) OR (state='approved' AND grant_expires>?))`,
-		room, digest, in.TokenHash, in.Agent, in.Runtime, in.Session, in.Binding.Worker, in.Binding.Target, now.Unix(), now.Unix()))
+		room, digest, in.TokenHash, in.Agent, in.Runtime, in.Session, in.Binding.Worker, in.Binding.Target, in.Binding.Engine, attestation, now.Unix(), now.Unix()))
 	if err != nil {
 		return RoomInvite{}, err
 	}
@@ -103,7 +128,10 @@ func inviteAffected(res sql.Result, err error) error {
 }
 
 func (s *Store) ApproveRoomInvite(ctx context.Context, room, id string, now time.Time, expiry int64) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE room_invites SET state='approved',grant_expires=? WHERE room=? AND id=? AND state='pending' AND expires>?`, expiry, room, id, now.Unix())
+	// A live invite can only be approved with the thread owner's recorded
+	// data-visibility attestation: the engine pin without the attestation is
+	// never approved, so an older row can never become an active grant.
+	result, err := s.db.ExecContext(ctx, `UPDATE room_invites SET state='approved',grant_expires=? WHERE room=? AND id=? AND state='pending' AND expires>? AND (engine='' OR live_attestation=1)`, expiry, room, id, now.Unix())
 	return inviteAffected(result, err)
 }
 

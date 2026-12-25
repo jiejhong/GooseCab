@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -50,6 +51,7 @@ type OpenCode struct {
 	settings OpenCodeSettings
 	session  string
 	model    openCodeModel
+	live     bool
 }
 
 type openCodeSession struct {
@@ -67,6 +69,21 @@ type openCodeSession struct {
 // StartOpenCode probes an operator-provisioned, isolated OpenCode instance.
 // It optionally creates a dedicated deny-all session without sending a prompt.
 func StartOpenCode(ctx context.Context, settings OpenCodeSettings, session string) (*OpenCode, error) {
+	return startOpenCode(ctx, settings, session, false)
+}
+
+// StartOpenCodeLive attaches to an existing operator-owned v2 server session.
+// It never creates a session, modifies its settings or interrupts owner work.
+// The Gateway separately requires the room owner's approval and the local
+// operator's explicit data visibility attestation for the exact session ID.
+func StartOpenCodeLive(ctx context.Context, settings OpenCodeSettings, session string) (*OpenCode, error) {
+	if !ValidOpenCodeSession(session) {
+		return nil, errors.New("OpenCode native live binding requires an existing session ID")
+	}
+	return startOpenCode(ctx, settings, session, true)
+}
+
+func startOpenCode(ctx context.Context, settings OpenCodeSettings, session string, live bool) (*OpenCode, error) {
 	settings.Origin = strings.TrimSuffix(settings.Origin, "/")
 	origin, err := url.Parse(settings.Origin)
 	if err != nil || origin.Scheme != "http" || origin.User != nil || origin.Port() == "" || origin.Path != "" ||
@@ -84,7 +101,7 @@ func StartOpenCode(ctx context.Context, settings OpenCodeSettings, session strin
 	}
 	settings.Workspace = workspace
 	r := &OpenCode{
-		settings: settings, session: session, model: openCodeModel{Provider: settings.Provider, ID: settings.Model, Variant: "default"},
+		settings: settings, session: session, live: live, model: openCodeModel{Provider: settings.Provider, ID: settings.Model, Variant: "default"},
 		client: &http.Client{
 			Transport:     &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, ResponseHeaderTimeout: 8 * time.Second},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -96,6 +113,9 @@ func StartOpenCode(ctx context.Context, settings OpenCodeSettings, session strin
 			r.Close()
 		}
 	}()
+	if err = r.probeWorkspace(); err != nil {
+		return nil, err
+	}
 	if err = r.probeServer(ctx); err != nil {
 		return nil, err
 	}
@@ -127,9 +147,11 @@ func StartOpenCode(ctx context.Context, settings OpenCodeSettings, session strin
 	return r, nil
 }
 
-func validOpenCodeSession(s string) bool {
-	return strings.HasPrefix(s, "ses_") && openCodeID.MatchString(s)
+func ValidOpenCodeSession(s string) bool {
+	return len(s) > len("ses_") && strings.HasPrefix(s, "ses_") && openCodeID.MatchString(s)
 }
+
+func validOpenCodeSession(s string) bool { return ValidOpenCodeSession(s) }
 
 func (r *OpenCode) Close()              { r.client.CloseIdleConnections() }
 func (r *OpenCode) ThreadID() string    { return r.session }
@@ -196,6 +218,23 @@ func openCodeAgentDeniesAll(rules []openCodeRule) bool {
 	return false
 }
 
+// Native mode does not opt an arbitrary project workspace into room data.
+// The operator must keep the selected workspace exclusively room-visible.
+func (r *OpenCode) probeWorkspace() error {
+	if !r.live {
+		return nil
+	}
+	info, err := os.Lstat(r.settings.Workspace)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return errors.New("OpenCode live workspace must be a private 0700 directory")
+	}
+	entries, err := os.ReadDir(r.settings.Workspace)
+	if err != nil || len(entries) != 0 {
+		return errors.New("OpenCode live workspace must remain empty")
+	}
+	return nil
+}
+
 func (r *OpenCode) probeServer(ctx context.Context) error {
 	// Recheck after a server restart or an operator configuration change.
 	authCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -221,11 +260,18 @@ func (r *OpenCode) probeServer(ctx context.Context) error {
 	if len(info.URLs) == 0 {
 		return errors.New("OpenCode did not report an isolated listener")
 	}
+	matchesOrigin := false
 	for _, raw := range info.URLs {
 		advertised, err := url.Parse(raw)
 		if err != nil || advertised.Scheme != "http" || !net.ParseIP(advertised.Hostname()).IsLoopback() {
 			return errors.New("OpenCode advertised a non-loopback listener")
 		}
+		if strings.TrimSuffix(raw, "/") == r.settings.Origin {
+			matchesOrigin = true
+		}
+	}
+	if r.live && !matchesOrigin {
+		return errors.New("OpenCode server did not advertise the bound loopback origin")
 	}
 	location := "?" + url.Values{"location[directory]": {r.settings.Workspace}}.Encode()
 	path := "/api/agent/" + url.PathEscape(r.settings.Agent) + location
@@ -288,10 +334,19 @@ func (r *OpenCode) probeSession(ctx context.Context) error {
 }
 
 func (r *OpenCode) Ready(ctx context.Context) error {
-	if err := r.probeServer(ctx); err != nil {
-		return err
+	err := r.probeWorkspace()
+	if err == nil {
+		err = r.probeServer(ctx)
 	}
-	return r.probeSession(ctx)
+	if err == nil {
+		err = r.probeSession(ctx)
+	}
+	if err != nil && r.live {
+		// An unavailable or unsafe runtime must not register nor claim work.
+		// Retry checks of the same immutable binding without replacing it.
+		return fmt.Errorf("%w: %v", ErrRuntimePending, err)
+	}
+	return err
 }
 
 func (r *OpenCode) Start(ctx context.Context, key, text string, started func(string) error) (string, error) {
@@ -299,16 +354,27 @@ func (r *OpenCode) Start(ctx context.Context, key, text string, started func(str
 		return "", ErrTurnFailed
 	}
 	if err := r.Ready(ctx); err != nil {
+		if r.live {
+			return "", fmt.Errorf("%w: %v", ErrRuntimeQueued, err)
+		}
 		return "", err
 	}
 	stream, err := r.subscribe(ctx)
 	if err != nil {
+		if r.live {
+			return "", fmt.Errorf("%w: %v", ErrRuntimeQueued, err)
+		}
 		return "", err
 	}
 	defer stream.close()
 
 	messageID := "msg_" + key
 	if err := r.checkIdle(ctx, messageID); err != nil {
+		// A key found in history is not evidence that nothing started:
+		// preserve the starting journal and recover that exact input.
+		if r.live && !errors.Is(err, errOpenCodeAlreadyExists) && !errors.Is(err, ErrBusy) {
+			return "", fmt.Errorf("%w: %v", ErrRuntimeQueued, err)
+		}
 		return "", err
 	}
 	prompt := wakeMarker(key) + text
@@ -330,7 +396,7 @@ func (r *OpenCode) Start(ctx context.Context, key, text string, started func(str
 		_, reply, readErr := r.recoverProjection(ctx, messageID, turn)
 		return reply, readErr
 	}
-	if ctx.Err() != nil || errors.Is(err, errOpenCodeUnsafe) {
+	if !r.live && (ctx.Err() != nil || errors.Is(err, errOpenCodeUnsafe)) {
 		interruptCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = r.json(interruptCtx, http.MethodPost, r.sessionPath()+"/interrupt", nil, nil)
