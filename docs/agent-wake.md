@@ -249,3 +249,5 @@ Vendor instructions: [Codex authentication](https://developers.openai.com/codex/
 - The native Muse Code binary remains to be provisioned in isolation. Stable MSP v1 initialization confirms connection capabilities. A verified reply-only session also needs proof of an empty effective model toolset and a correlated start and terminal receipt. Both preflight contract tests run in CI without vendor binaries or model credentials.
 
 References: [OpenCode v2.0.29 source](https://github.com/anomalyco/opencode/tree/v2.0.29), [OpenCode permissions](https://opencode.ai/docs/permissions), [Muse Code MSP](https://github.com/meta-models/muse-code-sdk/tree/main/schema/msp/stable), [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/typescript), [Codex app-server](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server).
+
+For a third-party provider without official Claude login, see the separate [managed native Claude stream-json runner (draft)](claude-stream-native.md). It binds a dedicated startup native UUID and is not an arbitrary existing TUI attachment.

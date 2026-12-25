@@ -381,11 +381,8 @@ func WritePrivate(path string, value any) error {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	if err = dir.Sync(); err != nil {
-		return fmt.Errorf("sync wake journal directory: %w", err)
+	if err = replacePrivateFile(f.Name(), path, dir); err != nil {
+		return fmt.Errorf("commit wake journal: %w", err)
 	}
 	return nil
 }

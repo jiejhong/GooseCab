@@ -34,6 +34,10 @@ func TestProtectedClaudeNativeInviteBindsApprovedSession(t *testing.T) {
 	testProtectedNativeInvite(t, "claude", liveThreadUUID, "01929c3e-7a2f-7c30-9f6b-5d2b1a0c4e99")
 }
 
+func TestProtectedClaudeStreamNativeInviteBindsApprovedSession(t *testing.T) {
+	testProtectedNativeInvite(t, "claude-stream", liveThreadUUID, "01929c3e-7a2f-7c30-9f6b-5d2b1a0c4e99")
+}
+
 func testProtectedNativeInvite(t *testing.T, runtime, session, otherSession string) {
 	t.Helper()
 	t.Setenv("GOOSECAB_AGENT_TOKEN", fixtureLegacyToken)
